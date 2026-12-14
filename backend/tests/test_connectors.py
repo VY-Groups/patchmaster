@@ -168,3 +168,23 @@ def test_agent_connector_authenticated_https(monkeypatch):
         assert not await conn.connect()
 
     _run(main())
+
+
+def test_unified_windows_template_and_strict_reboot_result(monkeypatch):
+    from unittest.mock import AsyncMock
+    import agentless
+
+    conn = MagicMock()
+    conn.connect = AsyncMock(return_value=True)
+    conn.close = AsyncMock()
+    conn.run = AsyncMock(return_value=CommandResult(stdout="no"))
+    monkeypatch.setattr(agentless, "connector_for", lambda *a, **k: conn)
+    host = SimpleNamespace(os="Windows Server 2022")
+    assert not _run(agentless.reboot_required(host, mode="winrm"))
+    conn.run.assert_awaited_once_with(get_template("windows", "reboot_required"), {})
+    conn.run.return_value = CommandResult(stdout="not a valid response")
+    with pytest.raises(RuntimeError, match="Invalid reboot"):
+        _run(agentless.reboot_required(host, mode="winrm"))
+    host.os = "unknown"
+    with pytest.raises(ValueError, match="Unsupported operating system"):
+        _run(agentless.inventory(host))

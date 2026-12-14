@@ -6,9 +6,14 @@ import os
 import pytest
 
 os.environ.setdefault("JWT_SECRET", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
-os.environ["PM_MASTER_KEY"] = "test-master-key"
 
 from vault import CredentialVault, EnvMasterKeyProvider, CredentialType
+
+
+@pytest.fixture(autouse=True)
+def _isolated_master_key(monkeypatch):
+    monkeypatch.setenv("PM_MASTER_KEY", "test-master-key")
+    monkeypatch.delenv("PM_MASTER_KEY_FILE", raising=False)
 
 
 def _run(coro):
