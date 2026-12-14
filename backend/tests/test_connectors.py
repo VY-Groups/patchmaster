@@ -20,10 +20,10 @@ def _run(coro):
 def test_connector_for_modes():
     for mode in ("agent", "ssh", "winrm", "relay"):
         c = connector_for(None, mode=mode)
-        assert _run(c.connect()) is (mode != "ssh")
+        assert _run(c.connect()) is False
         r = _run(c.run("list_packages"))
         assert isinstance(r, CommandResult)
-        assert r.ok is (mode != "ssh")
+        assert r.ok is False
 
 
 def test_command_templates():
@@ -79,3 +79,56 @@ def test_ssh_verified_connection_executes_and_transfers(monkeypatch):
     sftp.get.assert_called_once_with("remote", "local")
     _run(conn.close())
     assert not _run(conn.run("list_packages")).ok
+
+
+def test_unimplemented_transports_refuse_operations():
+    for mode in ("agent", "relay"):
+        conn = connector_for(SimpleNamespace(ip="192.0.2.10"), mode=mode)
+        assert not _run(conn.connect())
+        assert not _run(conn.run("list_packages")).ok
+        assert not _run(conn.put_file("local", "remote"))
+        assert not _run(conn.get_file("remote", "local"))
+    with pytest.raises(ValueError, match="Unsupported connector"):
+        connector_for(None, mode="typo")
+
+
+def test_winrm_requires_tls_and_probe(monkeypatch):
+    import winrm
+
+    session = MagicMock()
+    session.run_ps.return_value = SimpleNamespace(
+        status_code=0, std_out=b"patchmaster-ready\r\n", std_err=b"")
+    factory = MagicMock(return_value=session)
+    monkeypatch.setattr(winrm, "Session", factory)
+    host = SimpleNamespace(ip="192.0.2.10")
+    creds = {"username": "test-user", "transport": "ntlm"}
+    conn = connector_for(host, mode="winrm", credentials=creds)
+    assert _run(conn.connect())
+    assert factory.call_args.args[0] == "https://192.0.2.10:5986/wsman"
+    assert factory.call_args.kwargs["server_cert_validation"] == "validate"
+    session.run_ps.assert_called_once_with("Write-Output 'patchmaster-ready'")
+    session.run_ps.return_value = SimpleNamespace(
+        status_code=1, std_out=b"", std_err=b"failed")
+    assert not _run(conn.run("Get-WindowsPackage")).ok
+    assert not _run(conn.put_file("local", "remote"))
+    assert not _run(conn.get_file("remote", "local"))
+    assert not _run(conn.connect())
+    assert not _run(conn.run("Get-WindowsPackage")).ok
+    disabled = connector_for(host, mode="winrm",
+                             credentials={**creds, "cert_validation": False})
+    assert not _run(disabled.connect())
+
+
+def test_winrm_negotiate_error_flag_is_not_success(monkeypatch):
+    from pypsrp import client as psrp_client
+
+    client = MagicMock()
+    client.execute_ps.return_value = ("patchmaster-ready", None, True)
+    factory = MagicMock(return_value=client)
+    monkeypatch.setattr(psrp_client, "Client", factory)
+    conn = connector_for(SimpleNamespace(ip="192.0.2.10"), mode="winrm",
+                         credentials={"username": "test-user"})
+    assert not _run(conn.connect())
+    assert factory.call_args.kwargs["ssl"] is True
+    assert factory.call_args.kwargs["cert_validation"] is True
+    assert not _run(conn.run("Get-WindowsPackage")).ok

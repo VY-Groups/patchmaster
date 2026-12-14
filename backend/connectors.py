@@ -46,25 +46,33 @@ class Connector(ABC):
         ...
 
 
-class AgentConnector(Connector):
+class UnavailableConnector(Connector):
+    """Fail closed until a transport has a real execution implementation."""
+
+    transport = "unavailable"
+
     async def connect(self) -> bool:
-        return True
+        return False
 
     async def run(self, template, params=None) -> CommandResult:
-        # shortcut: delegates to agent /run; simulated here
-        return CommandResult(ok=True, stdout="agent-ok")
+        return CommandResult(exit_code=1, ok=False,
+                             stderr=f"{self.transport} execution unavailable")
 
     async def put_file(self, local, remote) -> bool:
-        return True
+        return False
 
     async def get_file(self, remote, local) -> bool:
-        return True
+        return False
 
     async def facts(self) -> dict:
-        return {"transport": "agent"}
+        return {"transport": self.transport, "available": False}
 
     async def close(self) -> None:
         return None
+
+
+class AgentConnector(UnavailableConnector):
+    transport = "agent"
 
 
 class SshConnector(Connector):
@@ -149,119 +157,96 @@ class WinRmConnector(Connector):
         super().__init__(host, timeout)
         self.credentials = credentials or {}
         self._session = None
+        self._psrp = None
 
     async def connect(self) -> bool:
+        await self.close()
         ip = getattr(self.host, "ip", None) if self.host is not None else None
-        if not ip or not self.credentials.get("username"):
-            return True  # simulated (no creds)
-        transport = self.credentials.get("transport", "negotiate")
-        # normalize
-        if transport == "negotiate":
-            transport = "negotiate"  # handled by pypsrp
-        try:
-            # Prefer pypsrp for Negotiate (handles Kerberos/NTLM properly)
-            if transport in ("negotiate", "kerberos"):
-                try:
-                    from pypsrp.client import Client
-                    self._psrp = Client(
-                        ip,
-                        username=self.credentials["username"],
-                        password=self.credentials.get("password", ""),
-                        ssl=False,
-                        auth=transport,
-                        cert_validation=False,
-                    )
-                    self._transport = "psrp"
-                    return True
-                except Exception:
-                    self._psrp = None
-            # pywinrm for other transports
-            import winrm
-            if transport == "certificate":
-                self._session = winrm.Session(
-                    f"https://{ip}:5986/wsman",
-                    auth=(self.credentials.get("cert_pem", ""), self.credentials.get("key_pem", "")),
-                    transport="certificate",
-                    cert_validation=self.credentials.get("cert_validation", False),
-                )
-            elif transport == "ldap":
-                domain = self.credentials.get("domain", "")
-                user = self.credentials["username"]
-                if domain and "\\" not in user and "@" not in user:
-                    user = f"{domain}\\{user}"
-                self._session = winrm.Session(
-                    f"http://{ip}:5985/wsman",
-                    auth=(user, self.credentials.get("password", "")),
-                    transport="ntlm",
-                )
-            else:
-                self._session = winrm.Session(
-                    f"http://{ip}:5985/wsman",
-                    auth=(self.credentials["username"], self.credentials.get("password", "")),
-                    transport=transport if transport != "negotiate" else "ntlm",
-                )
-            self._transport = "winrm"
-            return True
-        except Exception:
-            self._session = None
-            self._psrp = None
+        if not ip or self.credentials.get("cert_validation") is False:
             return False
+        transport = self.credentials.get("transport", "negotiate")
+        user = self.credentials.get("username")
+        password = self.credentials.get("password", "")
+        if transport != "certificate" and not user:
+            return False
+        try:
+            if transport == "negotiate":
+                from pypsrp.client import Client
+                self._psrp = Client(ip, username=user, password=password,
+                                    ssl=True, port=5986, auth="negotiate",
+                                    cert_validation=True, connection_timeout=self.timeout)
+            else:
+                import winrm
+                if transport == "ldap":
+                    domain = self.credentials.get("domain", "")
+                    if domain and "\\" not in user and "@" not in user:
+                        user = f"{domain}\\{user}"
+                    transport = "ntlm"
+                if transport not in ("ntlm", "kerberos", "certificate"):
+                    return False
+                if transport == "certificate":
+                    cert = self.credentials.get("cert_pem")
+                    key = self.credentials.get("key_pem")
+                    if not cert or not key:
+                        return False
+                    auth = (None, None)
+                    options = {"cert_pem": cert, "cert_key_pem": key}
+                else:
+                    auth = (user, password)
+                    options = {}
+                address = f"[{ip}]" if ":" in ip else ip
+                operation_timeout = max(1, self.timeout)
+                self._session = winrm.Session(
+                    f"https://{address}:5986/wsman", auth=auth,
+                    transport=transport, server_cert_validation="validate",
+                    operation_timeout_sec=operation_timeout,
+                    read_timeout_sec=operation_timeout + 10, **options)
+            # Client constructors are lazy; establish and verify the session
+            # by executing a harmless probe before reporting availability.
+            probe = await self.run("Write-Output 'patchmaster-ready'")
+            if probe.ok and probe.stdout.strip() == "patchmaster-ready":
+                return True
+        except Exception:
+            pass
+        await self.close()
+        return False
 
     async def run(self, template, params=None) -> CommandResult:
-        # pypsrp path (Negotiate/Kerberos)
-        if getattr(self, "_transport", None) == "psrp" and getattr(self, "_psrp", None) is not None:
-            try:
-                out, streams, rc = self._psrp.execute_ps(template)
-                had_errors = getattr(streams, "had_errors", False) if streams else False
-                return CommandResult(exit_code=0 if not had_errors else 1,
-                                    stdout=str(out or ""),
-                                    stderr=str(streams) if (streams and had_errors) else "",
-                                    ok=not had_errors)
-            except Exception as e:
-                return CommandResult(ok=False, stderr=str(e), exit_code=1)
-        # pywinrm path
-        if self._session is not None:
-            try:
+        try:
+            if self._psrp is not None:
+                out, streams, had_errors = self._psrp.execute_ps(template)
+                failed = bool(had_errors or getattr(streams, "had_errors", False))
+                return CommandResult(exit_code=1 if failed else 0,
+                                     stdout=str(out or ""), ok=not failed,
+                                     stderr=str(streams) if failed else "")
+            if self._session is not None:
                 r = self._session.run_ps(template)
                 return CommandResult(exit_code=r.status_code,
-                                    stdout=r.std_out.decode("utf-8", "replace"),
-                                    stderr=r.std_err.decode("utf-8", "replace"),
-                                    ok=(r.status_code == 0))
-            except Exception as e:
-                return CommandResult(ok=False, stderr=str(e), exit_code=1)
-        return CommandResult(ok=True, stdout="winrm-ok")  # simulated
+                                     stdout=r.std_out.decode("utf-8", "replace"),
+                                     stderr=r.std_err.decode("utf-8", "replace"),
+                                     ok=r.status_code == 0)
+        except Exception:
+            return CommandResult(exit_code=1, ok=False, stderr="WinRM execution failed")
+        return CommandResult(exit_code=1, ok=False, stderr="WinRM connection unavailable")
 
     async def put_file(self, local, remote) -> bool:
-        return True
+        # No verified transfer implementation for this transport yet.
+        return False
 
     async def get_file(self, remote, local) -> bool:
-        return True
+        return False
 
     async def facts(self) -> dict:
-        return {"transport": "winrm"}
+        return {"transport": "winrm",
+                "available": self._session is not None or self._psrp is not None}
 
     async def close(self) -> None:
         self._session = None
+        self._psrp = None
 
 
-class RelayConnector(Connector):
-    async def connect(self) -> bool:
-        return True
-
-    async def run(self, template, params=None) -> CommandResult:
-        return CommandResult(ok=True, stdout="relay-ok")
-
-    async def put_file(self, local, remote) -> bool:
-        return True
-
-    async def get_file(self, remote, local) -> bool:
-        return True
-
-    async def facts(self) -> dict:
-        return {"transport": "relay"}
-
-    async def close(self) -> None:
-        return None
+class RelayConnector(UnavailableConnector):
+    transport = "relay"
 
 
 def connector_for(host, mode: str = "agent", credentials: dict = None) -> Connector:
@@ -273,4 +258,6 @@ def connector_for(host, mode: str = "agent", credentials: dict = None) -> Connec
         return WinRmConnector(host, credentials=creds)
     if mode == "relay":
         return RelayConnector(host)
-    return AgentConnector(host)
+    if mode == "agent":
+        return AgentConnector(host)
+    raise ValueError("Unsupported connector mode")
