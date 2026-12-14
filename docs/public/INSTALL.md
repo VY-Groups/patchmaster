@@ -8,7 +8,8 @@ Audience: end users deploying Patch-SecOps Solution, installing/uninstalling age
 
 ```bash
 cd /mnt/c/Users/test/Desktop/pat-1
-cp .env.production .env && nano .env        # set secrets/DB creds/ports
+(umask 077; cp .env.production.example .env)
+nano .env                                    # set secrets/DB creds/ports
 make prod                                   # core stack
 make prod-monitoring                        # core stack + Prometheus+Grafana
 ```
