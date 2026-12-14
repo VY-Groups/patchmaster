@@ -224,3 +224,31 @@ A fixed systemctl argv observes state before and after mutation; a
 successful subprocess exit alone is not completion. Unverified mutation
 retains the fence. This is bounded service-state remediation, not a
 complete CIS benchmark, arbitrary policy engine, or Windows remediation.
+
+
+## Signed host trust enrollment
+
+An independently provisioned enrollment public key
+(PM_AGENT_TRUST_ENROLLMENT_PUBLIC_KEY) verifies a versioned public-only
+host bundle. The envelope body contains version=1, agent_id, generation,
+issued_at, expires_at and all four keyrings. The signing domain is
+PatchMaster/agent-trust-enrollment/v1 followed by a NUL byte and canonical
+sorted compact UTF-8 JSON. The signature uses Ed25519. The enrollment root
+must be separate from every execution/recovery role. Enrollment permits
+are valid for at most one day; authority key validity is enforced separately.
+
+On a POSIX endpoint with an existing protected configuration directory,
+the authorized deployment identity can run
+python scripts/install_execution_trust.py manifest.json --directory /etc/patchmaster/trust --expected-generation 0
+with the local PM_AGENT_EXECUTION_ID and enrollment public key configured.
+The installer serializes updates, verifies the previous signed generation,
+requires exactly the next generation, and atomically publishes the bundle.
+Configure PM_AGENT_TRUST_BUNDLE_PATH=/etc/patchmaster/trust/trust-bundle.json
+in the agent service (with the pinned identity and enrollment key). An
+explicit bundle takes precedence over legacy environment keys, and missing
+or invalid bundles fail closed. The service reads and verifies the bundle
+for each authorization. The installer never installs private keys or
+changes the service, and does not permit an ordinary generation rollback.
+Privileged file restoration, enrollment-root rotation, Windows ACL-native
+installation and automated remote fleet rollout still require their own
+acceptance and controls.

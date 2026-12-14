@@ -29,6 +29,14 @@ def _keyring(role):
     if role not in ROLES:
         raise ValueError("Invalid authority role")
     name = role.removesuffix("_PUBLIC_KEY") + "_KEYRING"
+    if "PM_AGENT_TRUST_BUNDLE_PATH" in os.environ:
+        # Explicit installed configuration is authoritative; no legacy fallback.
+        if __package__:
+            from .trust_bundle import load_installed_bundle
+        else:
+            from trust_bundle import load_installed_bundle
+        body = load_installed_bundle()
+        return parse_keyring(json.dumps(body["keyrings"][name], separators=(",", ":")))
     if name not in os.environ:
         return None
     return parse_keyring(os.environ[name])
