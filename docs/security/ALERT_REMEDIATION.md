@@ -13,15 +13,15 @@ must be reviewed before declaring closure.
 
 ## Sensitive deployment material
 
-Tracked deployment configuration, SQL backup and diagnostic export paths
-were identified by repository tree metadata only. Their contents were not
-inspected or copied. Treat these as potential exposure until the owner
-reviews them. Preserve necessary backups in approved private storage,
-remove tracked copies through a reviewed change, and rotate any exposed
-credentials. Removing a file from the current tree does not remove it
-from Git history. No history rewrite or credential rotation is performed
-by this change. Gitignore rules prevent accidental additions of new copies
-but do not untrack existing files.
+The tracked production environment file, SQL backup and diagnostic CSV
+are removed from this candidate's current tree. The production environment
+is replaced by a credential-free example; packaging and installation now
+use that example. Existing local deployment files must remain private.
+The owner reports that credentials are expired; independent revocation
+and exposure verification are still necessary. Historical commits retain
+the removed files. Preserve any required backup in approved private storage.
+No history rewrite, credential rotation or deletion of a live database
+has been performed. Gitleaks findings still require an exact-head rescan.
 
 ## Alert closure criteria
 
