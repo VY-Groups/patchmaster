@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 import ipaddress
 import os
 
@@ -160,15 +163,77 @@ class AgentConnector(UnavailableConnector):
             await client.aclose()
 
 
-class SshConnector(Connector):
-    def __init__(self, host=None, timeout: int = 60, credentials: Optional[dict] = None):
+# Keep slow synchronous remote operations out of the ASGI loop and the
+# default executor (which is also used for DNS). Limit running workers per
+# process; the per-connector lock serializes access to its client/session.
+_TRANSPORT_EXECUTOR = ThreadPoolExecutor(max_workers=8, thread_name_prefix="pm-transport")
+
+
+class BlockingConnector(Connector):
+    def __init__(self, host=None, timeout: int = 60):
         super().__init__(host, timeout)
-        self.credentials = credentials or {}
-        self._client = None
+        # Snapshot loaded ORM fields on the caller's thread. Workers never
+        # access the AsyncSession or lazily load a Host.
+        self._ip = getattr(host, "ip", None)
+        self._io_lock = asyncio.Lock()
+
+    async def _offload(self, operation, *args):
+        async with self._io_lock:
+            loop = asyncio.get_running_loop()
+            worker = loop.run_in_executor(_TRANSPORT_EXECUTOR, partial(operation, *args))
+            try:
+                return await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                # A cancelled asyncio waiter does not stop synchronous I/O.
+                # Keep ownership until the worker finishes so finally: close()
+                # cannot race it. Repeated cancellation must not release the
+                # lock prematurely. Library network timeouts remain in force.
+                while not worker.done():
+                    try:
+                        await asyncio.shield(worker)
+                    except asyncio.CancelledError:
+                        continue
+                    except Exception:
+                        break
+                if worker.done() and not worker.cancelled():
+                    worker.exception()  # consume worker failure on cancellation
+                raise
 
     async def connect(self) -> bool:
-        await self.close()
-        ip = getattr(self.host, "ip", None) if self.host is not None else None
+        try:
+            return await self._offload(self._connect_sync)
+        except asyncio.CancelledError:
+            await self.close()
+            raise
+
+    async def run(self, template, params=None) -> CommandResult:
+        return await self._offload(self._run_sync, template, params)
+
+    async def close(self) -> None:
+        await self._offload(self._close_sync)
+
+    @abstractmethod
+    def _connect_sync(self) -> bool:
+        ...
+
+    @abstractmethod
+    def _run_sync(self, template, params=None) -> CommandResult:
+        ...
+
+    @abstractmethod
+    def _close_sync(self) -> None:
+        ...
+
+
+class SshConnector(BlockingConnector):
+    def __init__(self, host=None, timeout: int = 60, credentials: Optional[dict] = None):
+        super().__init__(host, timeout)
+        self.credentials = dict(credentials or {})
+        self._client = None
+
+    def _connect_sync(self) -> bool:
+        self._close_sync()
+        ip = self._ip
         if not ip or not self.credentials.get("username"):
             return False
         client = None
@@ -182,7 +247,8 @@ class SshConnector(Connector):
             client.connect(ip, username=self.credentials["username"],
                           password=self.credentials.get("password"),
                           key_filename=self.credentials.get("key_filename"),
-                          timeout=self.timeout, banner_timeout=self.timeout)
+                          timeout=self.timeout, banner_timeout=self.timeout,
+                          auth_timeout=self.timeout)
             self._client = client
             return True
         except Exception:
@@ -193,7 +259,7 @@ class SshConnector(Connector):
                     pass
             return False
 
-    async def run(self, template, params=None) -> CommandResult:
+    def _run_sync(self, template, params=None) -> CommandResult:
         if self._client is None:
             return CommandResult(ok=False, stderr="SSH connection unavailable", exit_code=1)
         try:
@@ -202,24 +268,32 @@ class SshConnector(Connector):
             err = stderr.read().decode("utf-8", "replace")
             rc = stdout.channel.recv_exit_status()
             return CommandResult(exit_code=rc, stdout=out, stderr=err, ok=(rc == 0))
-        except Exception as e:
-            return CommandResult(ok=False, stderr=str(e), exit_code=1)
+        except Exception:
+            return CommandResult(ok=False, stderr="SSH execution failed", exit_code=1)
 
     async def put_file(self, local, remote) -> bool:
+        return await self._offload(self._put_file_sync, local, remote)
+
+    def _put_file_sync(self, local, remote) -> bool:
         if self._client is None:
             return False
         try:
             with self._client.open_sftp() as sftp:
+                sftp.get_channel().settimeout(self.timeout)
                 sftp.put(local, remote)
             return True
         except Exception:
             return False
 
     async def get_file(self, remote, local) -> bool:
+        return await self._offload(self._get_file_sync, remote, local)
+
+    def _get_file_sync(self, remote, local) -> bool:
         if self._client is None:
             return False
         try:
             with self._client.open_sftp() as sftp:
+                sftp.get_channel().settimeout(self.timeout)
                 sftp.get(remote, local)
             return True
         except Exception:
@@ -228,7 +302,7 @@ class SshConnector(Connector):
     async def facts(self) -> dict:
         return {"transport": "ssh"}
 
-    async def close(self) -> None:
+    def _close_sync(self) -> None:
         if self._client is not None:
             try:
                 self._client.close()
@@ -237,16 +311,16 @@ class SshConnector(Connector):
             self._client = None
 
 
-class WinRmConnector(Connector):
+class WinRmConnector(BlockingConnector):
     def __init__(self, host=None, timeout: int = 60, credentials: Optional[dict] = None):
         super().__init__(host, timeout)
-        self.credentials = credentials or {}
+        self.credentials = dict(credentials or {})
         self._session = None
         self._psrp = None
 
-    async def connect(self) -> bool:
-        await self.close()
-        ip = getattr(self.host, "ip", None) if self.host is not None else None
+    def _connect_sync(self) -> bool:
+        self._close_sync()
+        ip = self._ip
         if not ip or self.credentials.get("cert_validation") is False:
             return False
         transport = self.credentials.get("transport", "negotiate")
@@ -259,7 +333,9 @@ class WinRmConnector(Connector):
                 from pypsrp.client import Client
                 self._psrp = Client(ip, username=user, password=password,
                                     ssl=True, port=5986, auth="negotiate",
-                                    cert_validation=True, connection_timeout=self.timeout)
+                                    cert_validation=True, connection_timeout=self.timeout,
+                                    operation_timeout=max(1, self.timeout),
+                                    read_timeout=max(1, self.timeout) + 10)
             else:
                 import winrm
                 if transport == "ldap":
@@ -290,15 +366,15 @@ class WinRmConnector(Connector):
                     read_timeout_sec=operation_timeout + 10, **options)
             # Client constructors are lazy; establish and verify the session
             # by executing a harmless probe before reporting availability.
-            probe = await self.run("Write-Output 'patchmaster-ready'")
+            probe = self._run_sync("Write-Output 'patchmaster-ready'")
             if probe.ok and probe.stdout.strip() == "patchmaster-ready":
                 return True
         except Exception:
             pass
-        await self.close()
+        self._close_sync()
         return False
 
-    async def run(self, template, params=None) -> CommandResult:
+    def _run_sync(self, template, params=None) -> CommandResult:
         try:
             if self._psrp is not None:
                 out, streams, had_errors = self._psrp.execute_ps(template)
@@ -327,9 +403,21 @@ class WinRmConnector(Connector):
         return {"transport": "winrm",
                 "available": self._session is not None or self._psrp is not None}
 
-    async def close(self) -> None:
+    def _close_sync(self) -> None:
+        session, psrp = self._session, self._psrp
         self._session = None
         self._psrp = None
+        # run_ps/execute_ps own their remote shell/runspace lifecycle.
+        # Close the underlying HTTP session as well when exposed by the
+        # installed library; do this on the same serialized worker path.
+        for owner, attribute in ((session, "protocol"), (psrp, "wsman")):
+            try:
+                transport = getattr(getattr(owner, attribute, None), "transport", None)
+                http_session = getattr(transport, "session", None)
+                if http_session is not None:
+                    http_session.close()
+            except Exception:
+                pass
 
 
 class RelayConnector(UnavailableConnector):
