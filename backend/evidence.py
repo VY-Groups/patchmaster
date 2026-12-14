@@ -13,7 +13,7 @@ import json
 import os
 from typing import Any, Optional
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from models.db_models import EvidenceBundle, EvidenceItem
@@ -38,12 +38,12 @@ def _signing_key():
     try:
         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
         # accept base64-encoded 32-byte seed
-        seed = base64.b64decode(raw)
+        seed = base64.b64decode(raw, validate=True)
         if len(seed) != 32:
-            seed = hashlib.sha256(raw.encode()).digest()
+            raise ValueError("Expected a 32-byte Ed25519 seed")
         return Ed25519PrivateKey.from_private_bytes(seed)
     except Exception:
-        return None
+        raise ValueError("Invalid evidence signing key configuration") from None
 
 
 def _public_key_b64(priv) -> str:
@@ -59,43 +59,43 @@ async def create_bundle(session: AsyncSession, job_id: Optional[str] = None,
                        tenant_id: Optional[str] = None,
                        items: Optional[list[dict]] = None) -> EvidenceBundle:
     items = items or []
+    # Validate the signing configuration and hash all items before the first
+    # insert. The database requires a non-null bundle_hash.
+    priv = _signing_key()
+    item_hashes = [_hash_payload(it.get("payload", {})) for it in items]
+
+    # Serialize ledger appends across transactions in PostgreSQL. Keep the
+    # existing global chain format for compatibility with offline v1 bundles.
+    await session.execute(select(func.pg_advisory_xact_lock(780154322)))
     prev = await _previous_bundle_hash(session)
-    bundle = EvidenceBundle(
-        job_id=job_id,
-        tenant_id=tenant_id,
-        previous_bundle_hash=prev,
-        item_count=len(items),
-    )
-    session.add(bundle)
-    await session.flush()
-
-    item_hashes = []
-    for it in items:
-        ph = _hash_payload(it.get("payload", {}))
-        item = EvidenceItem(
-            bundle_id=bundle.id,
-            step=str(it.get("step", "")),
-            kind=str(it.get("kind", "")),
-            payload_ref=it.get("payload_ref"),
-            payload_hash=ph,
-        )
-        session.add(item)
-        item_hashes.append(ph)
-
     h = hashlib.sha256()
     if prev:
         h.update(prev.encode("utf-8"))
     for ih in sorted(item_hashes):
         h.update(ih.encode("utf-8"))
     h.update(str(job_id or "").encode("utf-8"))
-    bundle.bundle_hash = h.hexdigest()
-
-    # sign if key available
-    priv = _signing_key()
+    digest = h.hexdigest()
+    bundle = EvidenceBundle(
+        job_id=job_id,
+        tenant_id=tenant_id,
+        previous_bundle_hash=prev,
+        item_count=len(items),
+        bundle_hash=digest,
+    )
     if priv is not None:
-        sig = priv.sign(bundle.bundle_hash.encode("utf-8"))
+        sig = priv.sign(digest.encode("utf-8"))
         bundle.signature = base64.b64encode(sig).decode("utf-8")
         bundle.signer_key_id = _public_key_b64(priv)[:16]
 
+    session.add(bundle)
+    await session.flush()
+    for it, ph in zip(items, item_hashes):
+        session.add(EvidenceItem(
+            bundle_id=bundle.id,
+            step=str(it.get("step", "")),
+            kind=str(it.get("kind", "")),
+            payload_ref=it.get("payload_ref"),
+            payload_hash=ph,
+        ))
     await session.flush()
     return bundle

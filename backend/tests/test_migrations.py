@@ -310,3 +310,44 @@ def test_downgrade_to_base_removes_schema():
 
     sig = asyncio.run(_schema_signature(FRESH_DB))
     assert "hosts" not in sig["tables"], "downgrade must drop the model schema"
+
+
+def test_real_evidence_insert_and_concurrent_chain(monkeypatch):
+    """The ORM mock did not enforce the NOT NULL constraint or concurrent ordering."""
+    from sqlalchemy import select
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+    from evidence import create_bundle
+    from models.db_models import EvidenceBundle, EvidenceItem
+
+    monkeypatch.delenv("PM_EVIDENCE_SIGNING_KEY", raising=False)
+
+    async def exercise():
+        dbname = "pm_migrate_evidence"
+        await _reset_db(dbname)
+        await _migrate(dbname)
+        engine = create_async_engine(_url_for(dbname))
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        try:
+            async def append(job_id):
+                async with factory.begin() as session:
+                    bundle = await create_bundle(
+                        session, job_id=job_id, items=[
+                            {"step": "patch", "kind": "result", "payload": {"ok": True}}
+                        ],
+                    )
+                    assert bundle.id is not None
+                    assert len(bundle.bundle_hash) == 64
+
+            await asyncio.gather(append("job-a"), append("job-b"))
+            async with factory() as session:
+                rows = (await session.execute(
+                    select(EvidenceBundle).order_by(EvidenceBundle.id)
+                )).scalars().all()
+                assert len(rows) == 2
+                assert rows[0].previous_bundle_hash is None
+                assert rows[1].previous_bundle_hash == rows[0].bundle_hash
+                assert len((await session.execute(select(EvidenceItem))).scalars().all()) == 2
+        finally:
+            await engine.dispose()
+
+    asyncio.run(exercise())

@@ -1,7 +1,7 @@
 ﻿patch@patchmaster:~$ ls
 patchmaster-2.0.17.tar.gz
 patch@patchmaster:~$ tar -xvf patchmaster-2.0.17.tar.gz
-.env.production
+.env.production.example
 agent/
 auto-setup.ps1
 auto-setup.sh
