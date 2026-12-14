@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import ipaddress
 import os
 
@@ -75,7 +76,7 @@ class UnavailableConnector(Connector):
 
 
 class AgentConnector(UnavailableConnector):
-    """Authenticated Linux agent read operations over a configured TLS endpoint.
+    """Authenticated Linux/Windows agent read operations over a configured TLS endpoint.
 
     Existing agents listen on HTTP; operators must provision a trusted TLS
     reverse proxy on each managed host before enabling this connector.
@@ -85,14 +86,19 @@ class AgentConnector(UnavailableConnector):
     def __init__(self, host=None, timeout: int = 60):
         super().__init__(host, timeout)
         self._client = None
+        self._family = None
 
     async def connect(self) -> bool:
         await self.close()
         token = getattr(self.host, "agent_token", None)
         if not getattr(self.host, "id", None) or not isinstance(token, str) or not token.strip():
             return False
-        if "win" in str(getattr(self.host, "os", "")).lower():
-            return False  # existing Windows /run is cmd.exe, not PowerShell
+        from agentless import _host_family
+        try:
+            family = _host_family(self.host)
+        except ValueError:
+            return False
+        self._family = family
         try:
             import httpx
             address = ipaddress.ip_address(self.host.ip)
@@ -129,11 +135,19 @@ class AgentConnector(UnavailableConnector):
 
     async def run(self, template, params=None) -> CommandResult:
         from command_templates import get_template
-        allowed = {get_template("linux", name)
+        if self._family not in ("linux", "windows"):
+            return CommandResult(exit_code=1, ok=False, stderr="Agent connection unavailable")
+        allowed = {get_template(self._family, name)
                    for name in ("list_packages", "reboot_required")}
         if template not in allowed or params:
             return CommandResult(exit_code=1, ok=False,
                                  stderr="Agent operation not enabled")
+        if self._family == "windows":
+            # The existing /run API uses cmd.exe on Windows. Encode only
+            # fixed allowlisted scripts, never caller-provided PowerShell.
+            script = "$ErrorActionPreference = 'Stop'; " + template
+            encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+            return await self._execute("powershell.exe -NoProfile -NonInteractive -EncodedCommand " + encoded)
         return await self._execute(template)
 
     async def facts(self) -> dict:
@@ -141,6 +155,7 @@ class AgentConnector(UnavailableConnector):
 
     async def close(self) -> None:
         client, self._client = self._client, None
+        self._family = None
         if client is not None:
             await client.aclose()
 
