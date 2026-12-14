@@ -127,10 +127,21 @@ jobs:
       - run: pip install bandit==1.9.4 pip-audit==2.10.1
       # -lll = high severity only; medium/low findings are tracked separately.
       - run: bandit -r backend agent -x 'backend/tests' -lll -q
-      - run: pip-audit -r backend/requirements.txt
-      - name: gitleaks (secret scanning, S0-1)
+      - name: Dependency security audit (bounded retry)
+        if: success() || failure()
         run: |
-          curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz" -o /tmp/gitleaks.tgz
+          for attempt in 1 2 3; do
+            if pip-audit --strict -r backend/requirements.txt; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ]; then sleep "$((attempt * 5))"; fi
+          done
+          echo "Dependency audit failed after three attempts" >&2
+          exit 1
+      - name: gitleaks (secret scanning, S0-1)
+        if: success() || failure()
+        run: |
+          curl --retry 3 --retry-all-errors --connect-timeout 15 --max-time 120 -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz" -o /tmp/gitleaks.tgz
           tar -xzf /tmp/gitleaks.tgz -C /tmp gitleaks
           /tmp/gitleaks dir . --config .gitleaks.toml --no-banner --redact=100
 
