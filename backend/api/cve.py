@@ -814,8 +814,14 @@ async def filter_security_packages(
     packages = body.get("packages", [])
     severity_threshold = body.get("severity_threshold", "low")
 
-    if not host_id or not packages:
-        raise HTTPException(400, "host_id and packages required")
+    if isinstance(host_id, str) and host_id.isdigit():
+        host_id = int(host_id)
+    if (type(host_id) is not int or host_id <= 0 or not isinstance(packages, list)
+            or not 1 <= len(packages) <= 10000
+            or any(not isinstance(pkg, str) or not pkg or len(pkg) > 200 for pkg in packages)
+            or len(set(packages)) != len(packages)
+            or severity_threshold not in {"low", "medium", "high", "critical"}):
+        raise HTTPException(400, "Valid host ID, package selection and severity threshold required")
 
     # Get host to determine OS
     host = await _visible_host(db, user, host_id)
@@ -852,37 +858,24 @@ async def filter_security_packages(
     severity_scores = {"low": 0.1, "medium": 4.0, "high": 7.0, "critical": 9.0}
     min_score = severity_scores.get(severity_threshold, 0.1)
 
-    # Query CVE database for each package
-    security_packages = []
-    cve_details = {}
-
-    for pkg in packages:
-        # Query CVEs for this package on this OS family
-        result = await db.execute(
-            select(CVE)
-            .where(
-                or_(
-                    CVE.affected_products.ilike(f"%{pkg}%"),
-                    CVE.description.ilike(f"%{pkg}%"),
-                ),
-                CVE.cvss_score >= min_score,
-            )
-            .limit(10)
-        )
-        cves = result.scalars().all()
-
-        if cves:
-            security_packages.append(pkg)
-            cve_details[pkg] = [
-                {
-                    "cve_id": cve.id,
-                    "severity": cve.severity.value,
-                    "score": cve.cvss_score,
-                    "description": cve.description[:200] if cve.description else "",
-                }
-                for cve in cves
-            ]
-
+    # Only explicit active mappings for this authorized host are eligible.
+    # A substring in a CVE description is not package applicability evidence.
+    rows = (await db.execute(select(HostCVE, CVE)
+            .join(CVE, CVE.id == HostCVE.cve_id)
+            .where(HostCVE.host_id == host.id, HostCVE.status == "active",
+                   HostCVE.package_name.in_(packages),
+                   CVE.cvss_score >= min_score))).all()
+    cve_details: dict = {}
+    for mapping, cve in rows:
+        if not mapping.current_version or not mapping.fixed_version:
+            continue
+        # These are recorded claims, not a verified native repository plan.
+        cve_details.setdefault(mapping.package_name, []).append({
+            "cve_id": cve.id, "severity": cve.severity.value,
+            "score": cve.cvss_score, "recorded_current_version": mapping.current_version,
+            "recorded_fixed_version": mapping.fixed_version,
+        })
+    security_packages = [pkg for pkg in packages if pkg in cve_details]
     return {
         "security_packages": security_packages,
         "cve_details": cve_details,
@@ -890,6 +883,8 @@ async def filter_security_packages(
         "total_count": len(packages),
         "os_family": os_family,
         "severity_threshold": severity_threshold,
+        "selection_basis": "recorded_host_mapping",
+        "compatibility": "unverified",
     }
 
 

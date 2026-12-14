@@ -5,6 +5,7 @@ Handles requires, conflicts, and replaces relationships.
 """
 
 import logging
+import heapq
 from typing import Dict, List, Set, Optional, Any
 from dataclasses import dataclass, field
 from enum import Enum
@@ -103,29 +104,19 @@ class DependencyResolver:
         Raises:
             CircularDependencyError: If circular dependencies exist
         """
-        # Calculate in-degree for each package
-        in_degree = {pkg_id: 0 for pkg_id in self._dep_graph}
-        for pkg_id, deps in self._dep_graph.items():
-            for dep in deps:
-                if dep in in_degree:
-                    in_degree[dep] += 1
-
-        # Start with packages that have no dependencies
+        # The edges point from a package to its prerequisites. Count the
+        # prerequisites, not incoming dependents.
+        in_degree = {pkg_id: len(deps) for pkg_id, deps in self._dep_graph.items()}
         queue = [pkg_id for pkg_id, degree in in_degree.items() if degree == 0]
+        heapq.heapify(queue)
         result = []
-
         while queue:
-            # Sort queue for deterministic ordering
-            queue.sort()
-            pkg_id = queue.pop(0)
+            pkg_id = heapq.heappop(queue)
             result.append(pkg_id)
-
-            # Update in-degree for packages that depend on this one
-            # Use reverse graph: packages that have pkg_id as a dependency
             for dependent in self._reverse_graph.get(pkg_id, set()):
                 in_degree[dependent] -= 1
                 if in_degree[dependent] == 0:
-                    queue.append(dependent)
+                    heapq.heappush(queue, dependent)
 
         # Check for cycles
         if len(result) != len(self._dep_graph):
@@ -155,19 +146,24 @@ class DependencyResolver:
             MissingDependencyError: If a required dependency is missing
             ConflictError: If conflicting packages are detected
         """
-        # Build the set of packages to resolve
-        packages_to_resolve = set(requested_packages)
-
-        # Add required dependencies
-        for pkg_id in list(packages_to_resolve):
-            if pkg_id in self.packages:
-                pkg = self.packages[pkg_id]
-                packages_to_resolve.update(pkg.requires)
-
-                if include_optional:
-                    for dep in pkg.dependencies.get("recommends", []):
-                        if dep in self.packages:
-                            packages_to_resolve.add(dep)
+        # Traverse the complete required dependency closure. Unknown
+        # requested IDs and missing prerequisites are errors, not success.
+        if len(self.packages) > 10000 or len(requested_packages) > 10000:
+            raise DependencyError("Package graph exceeds planning limit")
+        packages_to_resolve: Set[str] = set()
+        pending = list(requested_packages)
+        while pending:
+            pkg_id = pending.pop()
+            if pkg_id in packages_to_resolve:
+                continue
+            if pkg_id not in self.packages:
+                raise MissingDependencyError(f"Missing package metadata: {pkg_id}")
+            pkg = self.packages[pkg_id]
+            packages_to_resolve.add(pkg_id)
+            pending.extend(pkg.requires)
+            if include_optional:
+                pending.extend(dep for dep in pkg.dependencies.get("recommends", [])
+                               if dep in self.packages)
 
         # Check for conflicts
         self._check_conflicts(packages_to_resolve)
@@ -193,7 +189,9 @@ class DependencyResolver:
                 continue
 
             pkg = self.packages[pkg_id]
-            conflicts = set(pkg.conflicts) & packages
+            # Replacements need an installed-state/removal plan; never
+            # infer that both packages can safely be installed together.
+            conflicts = (set(pkg.conflicts) | set(pkg.replaces)) & packages
             if conflicts:
                 raise ConflictError(f"Package {pkg_id} conflicts with: {conflicts}")
 
@@ -233,8 +231,26 @@ async def resolve_dependencies(
 
 def parse_package_metadata(package_data: Dict[str, Any]) -> PackageMetadata:
     """Parse package metadata from dictionary."""
+    if not isinstance(package_data, dict):
+        raise DependencyError("Package metadata must be an object")
+    for key in ("id", "name", "version"):
+        value = package_data.get(key)
+        if not isinstance(value, str) or not value.strip() or len(value) > 200:
+            raise DependencyError(f"Invalid package metadata: {key}")
+    for key in ("requires", "conflicts", "replaces", "provides"):
+        values = package_data.get(key, [])
+        if (not isinstance(values, list) or len(values) > 1000
+                or any(not isinstance(v, str) or not v.strip() or len(v) > 200 for v in values)):
+            raise DependencyError(f"Invalid package metadata: {key}")
+    dependencies = package_data.get("dependencies", {})
+    if not isinstance(dependencies, dict) or any(
+        not isinstance(values, list) or len(values) > 1000
+        or any(not isinstance(v, str) or not v.strip() or len(v) > 200 for v in values)
+        for values in dependencies.values()
+    ):
+        raise DependencyError("Invalid dependency metadata")
     return PackageMetadata(
-        package_id=package_data.get("id", ""),
+        package_id=package_data["id"],
         name=package_data.get("name", ""),
         version=package_data.get("version", ""),
         requires=package_data.get("requires", []),

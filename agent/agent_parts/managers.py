@@ -37,76 +37,49 @@ class BasePackageManager:
         raise NotImplementedError()
 
     def _filter_security_packages(self, packages):
-        """
-        Query backend to filter packages to only those with CVEs.
-        Used on platforms without native security classification.
+        """Obtain scoped classifications without broadening failed requests."""
+        from urllib.parse import urlsplit
+        import requests
 
-        Args:
-            packages: List of package dicts with 'name' key or list of strings
-
-        Returns:
-            List of package names that have security vulnerabilities
-        """
+        controller_url = os.getenv("CONTROLLER_URL", "").rstrip("/")
+        token = os.getenv("AGENT_TOKEN", "")
+        host_id = self._get_host_id()
+        parsed = urlsplit(controller_url)
+        if (parsed.scheme != "https" or not parsed.hostname or parsed.username
+                or parsed.password or parsed.query or parsed.fragment or not token or not host_id):
+            raise RuntimeError("Authenticated HTTPS security classification unavailable")
+        pkg_names = [p if isinstance(p, str) else p.get("name", "") if isinstance(p, dict) else ""
+                     for p in packages]
+        if any(not isinstance(p, str) or not p for p in pkg_names):
+            raise RuntimeError("Invalid package inventory")
+        pkg_names = list(dict.fromkeys(pkg_names))
+        if not pkg_names:
+            return []
         try:
-            import requests
-            import logging
-
-            # Get controller URL and token from environment
-            controller_url = os.getenv("CONTROLLER_URL", "http://localhost:3000")
-            token = os.getenv("AGENT_TOKEN", "")
-
-            # Get host ID from local cache
-            host_id = self._get_host_id()
-            if not host_id:
-                logging.warning("No host_id found, cannot filter security packages")
-                # Fallback: return all packages
-                return [
-                    p if isinstance(p, str) else p.get("name", "") for p in packages
-                ]
-
-            # Extract package names
-            pkg_names = []
-            for p in packages:
-                if isinstance(p, str):
-                    pkg_names.append(p)
-                elif isinstance(p, dict):
-                    pkg_names.append(p.get("name", ""))
-
-            pkg_names = [n for n in pkg_names if n]
-
-            if not pkg_names:
-                return []
-
-            # Query backend CVE filter API
-            response = requests.post(
-                f"{controller_url}/api/cve/filter-security",
-                json={
-                    "host_id": host_id,
-                    "packages": pkg_names,
-                    "severity_threshold": "medium",
-                },
-                headers={"Authorization": f"Bearer {token}"},
-                timeout=30,
-            )
-
-            if response.status_code == 200:
-                data = response.json()
-                security_pkgs = data.get("security_packages", [])
-                logging.info(
-                    f"CVE filter: {len(security_pkgs)}/{len(pkg_names)} packages have security issues"
+            with requests.Session() as session:
+                session.trust_env = False
+                response = session.post(
+                    f"{controller_url}/api/cve/filter-security",
+                    json={"host_id": host_id, "packages": pkg_names, "severity_threshold": "medium"},
+                    headers={"Authorization": f"Bearer {token}"},
+                    timeout=30, allow_redirects=False, verify=True,
                 )
-                return security_pkgs
-            else:
-                # Fallback: install all packages if backend query fails
-                logging.warning(
-                    f"CVE filter failed with status {response.status_code}, installing all packages"
-                )
-                return pkg_names
-
-        except Exception as e:
-            # Fallback: install all packages if query fails
-            logging.warning(f"CVE filter error: {e}, installing all packages")
-            return [p if isinstance(p, str) else p.get("name", "") for p in packages]
+            if response.status_code != 200:
+                raise ValueError("Security classification rejected")
+            data = response.json()
+            selected = data.get("security_packages")
+            if (data.get("selection_basis") != "recorded_host_mapping"
+                    or not isinstance(selected, list)
+                    or any(not isinstance(p, str) or p not in pkg_names for p in selected)
+                    or len(set(selected)) != len(selected)):
+                raise ValueError("Invalid security classification")
+            # Recorded mappings do not certify available versions. Refuse
+            # automatic mutation until a native compatibility plan is wired.
+            if data.get("compatibility") != "verified":
+                raise ValueError("Native security patch compatibility unverified")
+            return selected
+        except Exception:
+            raise RuntimeError("Security classification failed; no packages authorized") from None
 
     def _get_host_id(self):
         """Get host ID from local cache or registration"""
@@ -595,16 +568,16 @@ class PacmanManager(BasePackageManager):
         """Install packages (supports both official repos and AUR)"""
 
         # NEW: Security-only filtering via backend CVE database
-        if security_only and not local and not packages:
-            # Get all upgradable packages
-            upgradable = self.list_upgradable()
+        if security_only and not local:
+            # Explicit selections require the same classification as a fleet update.
+            upgradable = packages or self.list_upgradable()
             if not upgradable:
                 return 0, "No upgradable packages"
 
             # Query backend for security packages
             security_pkgs = self._filter_security_packages(upgradable)
             if not security_pkgs:
-                return 0, "No security updates available"
+                return 1, "No verified security update selection"
 
             packages = security_pkgs
 
@@ -969,16 +942,16 @@ class ApkManager(BasePackageManager):
         """Install packages"""
 
         # NEW: Security-only filtering via backend CVE database
-        if security_only and not local and not packages:
-            # Get all upgradable packages
-            upgradable = self.list_upgradable()
+        if security_only and not local:
+            # Explicit selections require the same classification as a fleet update.
+            upgradable = packages or self.list_upgradable()
             if not upgradable:
                 return 0, "No upgradable packages"
 
             # Query backend for security packages
             security_pkgs = self._filter_security_packages(upgradable)
             if not security_pkgs:
-                return 0, "No security updates available"
+                return 1, "No verified security update selection"
 
             packages = security_pkgs
 
@@ -1108,16 +1081,16 @@ class FreeBSDPkgManager(BasePackageManager):
         """Install packages"""
 
         # NEW: Security-only filtering via backend CVE database
-        if security_only and not local and not packages:
-            # Get all upgradable packages
-            upgradable = self.list_upgradable()
+        if security_only and not local:
+            # Explicit selections require the same classification as a fleet update.
+            upgradable = packages or self.list_upgradable()
             if not upgradable:
                 return 0, "No upgradable packages"
 
             # Query backend for security packages
             security_pkgs = self._filter_security_packages(upgradable)
             if not security_pkgs:
-                return 0, "No security updates available"
+                return 1, "No verified security update selection"
 
             packages = security_pkgs
 
