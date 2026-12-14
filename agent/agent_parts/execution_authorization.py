@@ -111,7 +111,10 @@ def persist_execution_result(execution_id, state, result):
     receipt = {**admission, "state": "reboot_pending" if reboot_pending else state,
                "completed_at": int(time.time()),
                "success": state == "success" and not reboot_pending,
-               "execution_performed": result.get("execution_performed") is True,
+               # Unknown execution is not equivalent to no mutation.
+               "execution_performed": (result.get("execution_performed")
+                                       if type(result.get("execution_performed")) is bool else None),
+               "reboot_required": result.get("reboot_required") is True,
                "rollback_verified": isinstance(result.get("rollback"), dict)
                                     and result["rollback"].get("verified") is True
                                     and result["rollback"].get("success") is True}

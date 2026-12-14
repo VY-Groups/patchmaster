@@ -686,7 +686,7 @@ async def _execute_rollout_run(run_id: int, *, claim_id: str | None = None) -> d
                     if not isinstance(approved, dict):
                         raise ValueError("missing approval receipt")
                     receipt = approved.get("receipt")
-                    if not verify_receipt(receipt, run.id, idx, approved["digest"]):
+                    if not isinstance(receipt, dict) or not verify_receipt(receipt, run.id, idx, approved["digest"]):
                         raise ValueError("invalid or expired approval receipt")
                     requester_id = (run.request_payload or {}).get("requester_id")
                     requester = await session.get(User, requester_id, populate_existing=True)

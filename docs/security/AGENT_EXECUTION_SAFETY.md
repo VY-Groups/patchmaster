@@ -190,3 +190,15 @@ does not consume the execution grant or start installation. Execution
 still verifies staged bytes and durably consumes the grant. Real HTTPS,
 Windows filesystem publication and complete fleet distribution acceptance
 remain required.
+
+
+## Windows native boot identity candidate
+
+PM_AGENT_WINDOWS_BOOT_ID_ENABLED=1 opts a test endpoint into the native
+Windows boot-environment GUID query. It refuses unknown structure lengths,
+zero GUIDs and failed queries, with no time-based fallback. The independent
+attestation still binds both boot IDs and the original fence. Native API
+availability and actual reboot identity change need dedicated Windows
+Server acceptance before enabling in production. The frontend supports
+submitting a signed reconciliation attestation and transferring approved
+artifacts separately from installation.

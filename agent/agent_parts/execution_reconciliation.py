@@ -76,8 +76,9 @@ def reconcile_after_reboot(execution_id, attestation):
     """Persist independent evidence, then release only the original crash fence.
 
     A process restart on the same kernel boot cannot prove no remote worker
-    survived. This path requires actual Linux boot-ID change. Windows and
-    other platforms without reliable identity remain fenced.
+    survived. This path requires an actual kernel boot-ID change. Windows
+    remains opt-in until native reboot acceptance; unsupported platforms
+    stay fenced.
     """
     with _hub._JOB_ADMISSION_LOCK:
         if _hub.JOB_STATUS.get("state") == "running":

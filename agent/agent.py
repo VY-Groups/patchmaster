@@ -657,10 +657,16 @@ def _release_execution_fence(path):
 
 
 def _kernel_boot_id():
-    """Linux kernel identity, not wall-clock or process start time."""
+    """Kernel boot identity, never wall-clock or process start time."""
     if IS_WINDOWS:
-        # Windows needs native boot identity acceptance before fence recovery.
-        return None
+        # Opt-in until dedicated real-reboot Windows acceptance is complete.
+        if os.environ.get("PM_AGENT_WINDOWS_BOOT_ID_ENABLED") != "1":
+            return None
+        if __package__:
+            from .agent_parts.windows_boot_identity import windows_boot_id
+        else:
+            from agent_parts.windows_boot_identity import windows_boot_id
+        return windows_boot_id()
     try:
         with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as handle:
             return str(uuid.UUID(handle.read().strip()))

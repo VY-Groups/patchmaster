@@ -90,7 +90,8 @@ def verified_run(run, host=None, *, max_age_seconds: int | None = None) -> bool:
     summary = run.summary or {}
     challenge = summary.get("challenge")
     receipt = summary.get("receipt")
-    if not isinstance(challenge, dict) or not verify_receipt(challenge, receipt):
+    if (not isinstance(challenge, dict) or not isinstance(receipt, dict)
+            or not verify_receipt(challenge, receipt)):
         return False
     if (str(getattr(run.status, "value", run.status)) != "success"
             or challenge["run_id"] != run.id or challenge["source_host_id"] != run.host_id
