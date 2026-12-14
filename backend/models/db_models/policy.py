@@ -43,6 +43,9 @@ class User(Base):
     username = Column(String(100), unique=True, nullable=False, index=True)
     email = Column(String(255), unique=True, nullable=False)
     hashed_password = Column(String(255), nullable=False)
+    # Immutable OIDC issuer/subject digest; NULL for existing/local accounts.
+    oidc_identity = Column(String(64), nullable=True)
+    __table_args__ = (Index("ux_users_oidc_identity", "oidc_identity", unique=True),)
     full_name = Column(String(200), default="")
     role = Column(Enum(UserRole), default=UserRole.viewer, nullable=False)
     is_active = Column(Boolean, default=True)

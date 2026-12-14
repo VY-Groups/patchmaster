@@ -43,3 +43,56 @@ def test_oidc_rejects_unverified_or_mismatched_identity(monkeypatch):
 def test_oidc_rejects_insecure_provider_url():
     with pytest.raises(HTTPException):
         oidc._https_url("http://id.example.test")
+
+
+def test_oidc_existing_local_account_cannot_be_auto_linked(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock
+    monkeypatch.setattr(oidc, "OIDC_ROLE_MAP", {})
+    monkeypatch.setattr(oidc, "OIDC_DEFAULT_ROLE", "viewer")
+    db = AsyncMock()
+    db.add = MagicMock()
+    missing, existing = MagicMock(), MagicMock()
+    missing.scalar_one_or_none.return_value = None
+    local = SimpleNamespace(email="admin@example.test", role=oidc.UserRole.admin, is_active=True)
+    existing.scalar_one_or_none.return_value = local
+    db.execute.side_effect = [missing, existing]
+    with pytest.raises(HTTPException) as err:
+        asyncio.run(oidc._resolve_user(db, {"sub": "other", "email": local.email}, "https://id.example.test"))
+    assert err.value.status_code == 409
+    assert local.role == oidc.UserRole.admin
+    db.add.assert_not_called()
+    db.flush.assert_not_awaited()
+
+
+def test_oidc_new_identity_bound_and_repeat_login(monkeypatch):
+    import asyncio
+    from unittest.mock import AsyncMock, MagicMock
+    monkeypatch.setattr(oidc, "OIDC_ROLE_MAP", {})
+    monkeypatch.setattr(oidc, "OIDC_DEFAULT_ROLE", "viewer")
+    monkeypatch.setattr(oidc, "hash_password", lambda value: "test-hash")
+    db = AsyncMock()
+    db.add = MagicMock()
+    missing = MagicMock()
+    missing.scalar_one_or_none.return_value = None
+    db.execute.side_effect = [missing, missing]
+    claims = {"sub": "subject", "email": "user@example.test"}
+    issuer = "https://id.example.test"
+    user = asyncio.run(oidc._resolve_user(db, claims, issuer))
+    assert user.oidc_identity == oidc._identity_digest(issuer, "subject")
+    assert user.oidc_identity != oidc._identity_digest("https://other.example.test", "subject")
+    assert user.oidc_identity != oidc._identity_digest(issuer, "other")
+    db.add.assert_called_once_with(user)
+    bound = MagicMock()
+    bound.scalar_one_or_none.return_value = user
+    db.execute.side_effect = None
+    db.execute.return_value = bound
+    assert asyncio.run(oidc._resolve_user(db, claims, issuer)) is user
+    with pytest.raises(HTTPException) as err:
+        asyncio.run(oidc._resolve_user(db, {**claims, "email": "changed@example.test"}, issuer))
+    assert err.value.status_code == 409
+    user.is_active = False
+    with pytest.raises(HTTPException) as err:
+        asyncio.run(oidc._resolve_user(db, claims, issuer))
+    assert err.value.status_code == 403
