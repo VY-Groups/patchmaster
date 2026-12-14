@@ -197,8 +197,12 @@ def test_custom_probe_uses_context():
 
 def test_restore_capable_fail_for_unknown_host():
     g = GateDefinition(type="restore_capable")
-    r = _run(check_gate(g, {"hosts": [_host(os="")] if False else SimpleNamespace(id=1, os="")} ))
+    r = _run(check_gate(g, {"hosts": [SimpleNamespace(id=1, os="")]}))
     assert r.status == GateStatus.failed.value
+    for malformed in (SimpleNamespace(id=1, os=""), {"id": 1}, "host", 1):
+        result = _run(check_gate(g, {"hosts": malformed}))
+        assert result.status == GateStatus.failed.value
+        assert result.reason == "invalid_host_selection"
     from restore_points.capabilities import host_capability
     assert host_capability(SimpleNamespace(os="")) == Capability.none
 
