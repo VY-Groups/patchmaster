@@ -36,7 +36,7 @@ def _make(policy_gates):
 
     def fake_session():
         s = AsyncMock()
-        async def get(model, pk):
+        async def get(model, pk, **kwargs):
             name = getattr(model, "__name__", str(model))
             if name == "RingRolloutRun":
                 return R()
@@ -56,10 +56,10 @@ def _make(policy_gates):
     return fake_session
 
 
-def test_failing_pre_gate_holds_run():
+def test_failing_pre_gate_holds_run(monkeypatch):
     fake_session = _make({"pre": [{"type": "approval_granted"}], "on_failure": "hold"})
     import api.ring_rollout as rr
-    rr.async_session = fake_session
+    monkeypatch.setattr(rr, "async_session", fake_session)
     res = asyncio.run(_execute_rollout_run(1))
     assert res["status"] == "hold"
     # gate_results recorded
@@ -67,12 +67,12 @@ def test_failing_pre_gate_holds_run():
     assert res.get("error") == "gate_failed_pre"
 
 
-def test_passing_pre_gate_promotes():
+def test_passing_pre_gate_promotes(monkeypatch):
     fake_session = _make({"pre": [{"type": "approval_granted"}], "on_failure": "hold"})
     # inject approval via policy? approval comes from context/run_summary; default False -> fail.
     # To pass, use a gate type that passes on empty hosts: host_reachable (vacuous)
     fake_session = _make({"pre": [{"type": "host_reachable"}], "on_failure": "hold"})
     import api.ring_rollout as rr
-    rr.async_session = fake_session
+    monkeypatch.setattr(rr, "async_session", fake_session)
     res = asyncio.run(_execute_rollout_run(1))
     assert res["status"] == "success"

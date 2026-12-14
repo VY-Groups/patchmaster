@@ -1,5 +1,8 @@
 import asyncio
+import hashlib
+import json
 import math
+import time
 from datetime import datetime
 
 def _utcnow():
@@ -133,11 +136,57 @@ def _parse_action(value: str) -> PatchAction:
 
 
 def _normalize_percent(value: Any) -> int:
-    try:
-        num = int(value)
-    except Exception:
-        return 100
-    return min(max(num, 1), 100)
+    if type(value) is not int or not 1 <= value <= 100:
+        raise ValueError("invalid ring batch percentage")
+    return value
+
+
+def _policy_digest(policy) -> str:
+    body = {"family": policy.target_os_family, "rings": policy.rings,
+            "guardrails": policy.guardrails, "config": policy.rollout_config}
+    return hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":"),
+                                     allow_nan=False).encode()).hexdigest()
+
+
+def _selector_ids(values):
+    if not isinstance(values, list):
+        raise ValueError("invalid rollout selector")
+    if any(type(v) is not int or v <= 0 for v in values):
+        raise ValueError("invalid rollout selector ID")
+    return values
+
+
+def _job_completion_timeout(config) -> int:
+    timeout = config.get("job_completion_timeout_seconds", 600)
+    if type(timeout) is not int or not 1 <= timeout <= 3600:
+        raise ValueError("invalid job completion timeout")
+    return timeout
+
+
+async def _await_ring_jobs(session, job_ids, timeout: int) -> dict:
+    """Read fresh durable job status; unknown or failed jobs never promote."""
+    if not job_ids or len(set(job_ids)) != len(job_ids):
+        return {"ok": False, "reason": "invalid_job_set"}
+    deadline = time.monotonic() + timeout
+    expected = set(job_ids)
+    active = {JobStatus.pending, JobStatus.scheduled, JobStatus.running}
+    while True:
+        rows = (await session.execute(select(PatchJob.id, PatchJob.status).where(
+            PatchJob.id.in_(job_ids)))).all()
+        statuses = dict(rows)
+        # End the read transaction before sleeping; do not hold locks.
+        await session.commit()
+        if set(statuses) != expected:
+            return {"ok": False, "reason": "missing_job_result"}
+        if all(status == JobStatus.success for status in statuses.values()):
+            return {"ok": True, "reason": "all_jobs_success"}
+        if any(status != JobStatus.success and status not in active for status in statuses.values()):
+            return {"ok": False, "reason": "unsuccessful_job"}
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return {"ok": False, "reason": "job_completion_timeout"}
+        await asyncio.sleep(min(2, remaining))
+
 
 
 async def _audit_rollout_event(
@@ -184,18 +233,22 @@ def _health_gate_for_host(host: Host, guardrails: dict[str, Any]) -> tuple[bool,
     if min_compliance is not None:
         try:
             threshold = float(min_compliance)
-            if float(host.compliance_score or 0.0) < threshold:
+            if not math.isfinite(threshold) or not 0 <= threshold <= 100:
+                raise ValueError("invalid compliance threshold")
+            if host.compliance_score is None or not math.isfinite(float(host.compliance_score)) or float(host.compliance_score) < threshold:
                 reasons.append(f"compliance_below_{threshold}")
         except Exception:
-            pass
+            reasons.append("invalid_compliance_threshold")
     max_cve = health.get("max_cve_count")
     if max_cve is not None:
         try:
             threshold = int(max_cve)
-            if int(host.cve_count or 0) > threshold:
+            if threshold < 0:
+                raise ValueError("invalid CVE threshold")
+            if host.cve_count is None or int(host.cve_count) > threshold:
                 reasons.append(f"cve_above_{threshold}")
         except Exception:
-            pass
+            reasons.append("invalid_cve_threshold")
     return (len(reasons) == 0), reasons
 
 
@@ -267,21 +320,20 @@ async def _rollback_threshold_violation(session: AsyncSession, previous_ring: di
 
 
 async def _resolve_ring_hosts(session: AsyncSession, policy: RingRolloutPolicy, ring: dict[str, Any]) -> list[Host]:
-    selector = ring.get("selector") if isinstance(ring, dict) else {}
-    selector = selector if isinstance(selector, dict) else {}
-    group_ids = selector.get("group_ids") or []
-    host_ids = selector.get("host_ids") or []
+    selector = ring.get("selector", {}) if isinstance(ring, dict) else None
+    if not isinstance(selector, dict) or set(selector) - {"group_ids", "host_ids"}:
+        raise ValueError("invalid rollout selector")
+    group_ids = _selector_ids(selector.get("group_ids", []))
+    host_ids = _selector_ids(selector.get("host_ids", []))
+    if selector and not (group_ids or host_ids):
+        raise ValueError("empty explicit rollout selector")
 
     stmt = select(Host).where(Host.is_online == True)
     family = str(policy.target_os_family or "").strip().lower()
     if host_ids:
-        ids = [int(v) for v in host_ids if str(v).isdigit()]
-        if ids:
-            stmt = stmt.where(Host.id.in_(ids))
+        stmt = stmt.where(Host.id.in_(host_ids))
     if group_ids:
-        gids = [int(v) for v in group_ids if str(v).isdigit()]
-        if gids:
-            stmt = stmt.where(Host.groups.any(HostGroup.id.in_(gids)))
+        stmt = stmt.where(Host.groups.any(HostGroup.id.in_(group_ids)))
     rows = (await session.execute(stmt.order_by(Host.id.asc()))).scalars().all()
     if family and family != "any":
         try:
@@ -295,9 +347,11 @@ async def _resolve_ring_hosts(session: AsyncSession, policy: RingRolloutPolicy, 
 
 async def _execute_rollout_run(run_id: int) -> dict[str, Any]:
     async with async_session() as session:
-        run = await session.get(RingRolloutRun, run_id)
+        run = await session.get(RingRolloutRun, run_id, with_for_update=True)
         if not run:
             return {"status": "missing_run", "run_id": run_id}
+        if run.status != RingRolloutStatus.pending and not (run.dry_run and run.status is None):
+            return {"status": "not_runnable", "run_id": run_id}
         policy = await session.get(RingRolloutPolicy, run.policy_id)
         if not policy:
             run.status = RingRolloutStatus.failed
@@ -306,6 +360,14 @@ async def _execute_rollout_run(run_id: int) -> dict[str, Any]:
             await session.commit()
             return {"status": "missing_policy", "run_id": run_id}
 
+        if not run.dry_run and (not policy.is_enabled or
+                (run.request_payload or {}).get("policy_digest") != _policy_digest(policy)):
+            run.status = RingRolloutStatus.held
+            run.completed_at = _utcnow()
+            run.summary = {**(run.summary or {}), "error": "policy_changed_or_unpinned"}
+            await session.commit()
+            return {"status": "hold", "run_id": run_id, "error": "policy_changed_or_unpinned"}
+
         rings = list(policy.rings or _policy_default_rings())
         guardrails = dict(policy.guardrails or {})
         rollout_config = dict(policy.rollout_config or {})
@@ -313,8 +375,9 @@ async def _execute_rollout_run(run_id: int) -> dict[str, Any]:
         gates_cfg = rollout_config.get("gates") if isinstance(rollout_config.get("gates"), dict) else {}
         on_gate_failure = str((gates_cfg or {}).get("on_failure") or rollout_config.get("on_gate_failure") or "hold")
         approval_cfg = dict(rollout_config.get("approval") or {})
-        require_approval = bool(approval_cfg.get("required", False))
-        per_ring = bool(approval_cfg.get("per_ring", True))
+        # Real patching always requires independent approval for every ring.
+        require_approval = not run.dry_run or bool(approval_cfg.get("required", False))
+        per_ring = not run.dry_run or bool(approval_cfg.get("per_ring", True))
 
         if run.status != RingRolloutStatus.running:
             run.status = RingRolloutStatus.running
@@ -414,6 +477,7 @@ async def _execute_rollout_run(run_id: int) -> dict[str, Any]:
                         "policy": policy,
                         "ring": ring or {},
                         "run_summary": current_summary,
+                        "approval": idx in approved_rings,
                         "maintenance_windows": None,
                     }
                     pre_results = await evaluate_gates(pre_gates, pre_ctx)
@@ -494,6 +558,13 @@ async def _execute_rollout_run(run_id: int) -> dict[str, Any]:
                 selected_hosts = hosts[:target_count]
                 ring_jobs = []
                 if not run.dry_run:
+                    if not selected_hosts:
+                        run.status = RingRolloutStatus.held
+                        run.completed_at = _utcnow()
+                        run.summary = {**current_summary, "error": "no_eligible_hosts"}
+                        await session.commit()
+                        return {"status": "hold", "run_id": run_id, "error": "no_eligible_hosts"}
+                    completion_timeout = _job_completion_timeout(rollout_config)
                     for host in selected_hosts:
                         job = PatchJob(
                             host_id=host.id,
@@ -511,6 +582,25 @@ async def _execute_rollout_run(run_id: int) -> dict[str, Any]:
                         ring_jobs.append(job.id)
                 total_jobs += len(ring_jobs)
 
+                if not run.dry_run:
+                    # Persist job IDs before workers see them. A restart must
+                    # not silently create the same ring a second time.
+                    current_summary["inflight_ring"] = {"index": idx, "job_ids": ring_jobs}
+                    current_summary["jobs_created"] = total_jobs
+                    run.summary = dict(current_summary)
+                    await session.commit()
+                    completion = await _await_ring_jobs(session, ring_jobs, completion_timeout)
+                    if not completion["ok"]:
+                        run.status = RingRolloutStatus.held
+                        run.completed_at = _utcnow()
+                        run.summary = {**current_summary, "error": completion["reason"],
+                                       "job_completion": completion}
+                        await session.commit()
+                        return {"status": "hold", "run_id": run_id, "error": completion["reason"]}
+                    # Refresh observed host state after completed patch jobs.
+                    for host in selected_hosts:
+                        await session.refresh(host)
+
                 # S1-1/S1-2: configured gates (post-phase) for this ring.
                 post_gates = parse_gates(rollout_config, phase="post", ring=ring)
                 if post_gates:
@@ -521,6 +611,7 @@ async def _execute_rollout_run(run_id: int) -> dict[str, Any]:
                         "policy": policy,
                         "ring": ring or {},
                         "run_summary": current_summary,
+                        "approval": idx in approved_rings,
                     }
                     post_results = await evaluate_gates(post_gates, post_ctx)
                     post_decision = decide(post_results, post_gates, on_failure=on_gate_failure)
@@ -581,6 +672,7 @@ async def _execute_rollout_run(run_id: int) -> dict[str, Any]:
                 current_summary["gate_decisions"] = gate_decisions
                 current_summary["gate_results"] = gate_results_list
                 current_summary.pop("awaiting_approval", None)
+                current_summary.pop("inflight_ring", None)
                 run.summary = current_summary
                 await session.commit()
                 if wait_seconds > 0 and idx < len(rings) - 1:
@@ -800,11 +892,15 @@ async def launch_rollout(
             "dry_run": bool(body.dry_run),
             "packages": list(body.packages or []),
             "hold_packages": list(body.hold_packages or []),
+            "policy_digest": _policy_digest(policy),
         },
         summary={},
     )
     db.add(run)
     await db.flush()
+    # The queue worker uses a separate transaction.
+    await db.commit()
+    await db.refresh(run)
     queue_job = await _enqueue_rollout_run_job(
         run=run,
         request=request,
@@ -832,15 +928,23 @@ async def approve_rollout_checkpoint(
     body: RingApprovalDecisionRequest,
     request: Request,
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(require_role(UserRole.admin, UserRole.operator)),
+    current_user: User = Depends(require_role(UserRole.admin)),
 ):
-    run = await db.get(RingRolloutRun, run_id)
+    run = await db.get(RingRolloutRun, run_id, with_for_update=True)
     if not run:
         raise HTTPException(status_code=404, detail="Rollout run not found")
     summary = dict(run.summary or {})
     awaiting = dict(summary.get("awaiting_approval") or {})
-    if not awaiting:
+    if not awaiting or run.status != RingRolloutStatus.pending:
         raise HTTPException(status_code=409, detail="Run is not waiting for approval")
+    if current_user.username == run.requested_by:
+        raise HTTPException(status_code=403, detail="Requester cannot approve own rollout")
+    if not body.note.strip():
+        raise HTTPException(status_code=422, detail="Approval note is required")
+    policy = await db.get(RingRolloutPolicy, run.policy_id)
+    if (not policy or not policy.is_enabled or
+            (run.request_payload or {}).get("policy_digest") != _policy_digest(policy)):
+        raise HTTPException(status_code=409, detail="Rollout policy changed; launch a new run")
     ring_index = int(awaiting.get("ring_index", 0))
     approved_rings = list(summary.get("approved_rings") or [])
     if ring_index not in approved_rings:
@@ -861,6 +965,23 @@ async def approve_rollout_checkpoint(
     run.summary = summary
     run.status = RingRolloutStatus.pending
     db.add(run)
+    await _audit_rollout_event(
+        db,
+        current_user,
+        action="ring_rollout.run_approved",
+        target_type="ring_rollout_run",
+        target_id=str(run.id),
+        details={"ring_index": ring_index, "note": body.note.strip()},
+    )
+    # Evidence must persist before any approved work is enqueued.
+    await create_bundle(
+        db, job_id=str(run.id),
+        items=[{"step": "approval", "kind": "approval_granted",
+                "payload": {"ring_index": ring_index, "by": current_user.username,
+                            "note": body.note.strip(), "policy_digest": (run.request_payload or {}).get("policy_digest")}}],
+    )
+    await db.commit()
+    await db.refresh(run)
     queue_job = await _enqueue_rollout_run_job(
         run=run,
         request=request,
@@ -869,24 +990,6 @@ async def approve_rollout_checkpoint(
     )
     run.queue_job_id = str(queue_job.get("id", ""))
     db.add(run)
-    await _audit_rollout_event(
-        db,
-        current_user,
-        action="ring_rollout.run_approved",
-        target_type="ring_rollout_run",
-        target_id=str(run.id),
-        details={"ring_index": ring_index, "note": body.note.strip(), "queue_job_id": run.queue_job_id},
-    )
-    try:
-        await create_bundle(
-            db,
-            job_id=str(run.id),
-            items=[{"step": "approval", "kind": "approval_granted",
-                    "payload": {"ring_index": ring_index, "by": getattr(current_user, "username", "system"),
-                                "note": body.note.strip()}}],
-        )
-    except Exception:
-        pass
     await db.commit()
     await db.refresh(run)
     return {"status": "accepted", "run": _serialize_run(run), "job": queue_job}
@@ -899,12 +1002,12 @@ async def reject_rollout_checkpoint(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_role(UserRole.admin, UserRole.operator)),
 ):
-    run = await db.get(RingRolloutRun, run_id)
+    run = await db.get(RingRolloutRun, run_id, with_for_update=True)
     if not run:
         raise HTTPException(status_code=404, detail="Rollout run not found")
     summary = dict(run.summary or {})
     awaiting = dict(summary.get("awaiting_approval") or {})
-    if not awaiting:
+    if not awaiting or run.status != RingRolloutStatus.pending:
         raise HTTPException(status_code=409, detail="Run is not waiting for approval")
     ring_index = int(awaiting.get("ring_index", 0))
     decisions = list(summary.get("approval_decisions") or [])
