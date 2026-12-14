@@ -75,6 +75,8 @@ def _completion_status(op_type: str, result: Any) -> str:
     if op_type != "ring_rollout.run":
         return "success"
     status = result.get("status") if isinstance(result, dict) else None
+    if not isinstance(status, str):
+        return "failed"
     return {
         "success": "success",
         "awaiting_approval": "awaiting_approval",
