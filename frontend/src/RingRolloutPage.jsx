@@ -227,7 +227,7 @@ export default function RingRolloutPage({ API, apiFetch, useInterval, toast }) {
     try {
       const response = await apiFetch(`${API}/api/ring-rollout/runs/${run.id}/${decision}`, {
         method: 'POST',
-        body: JSON.stringify({ note: approvalNote }),
+        body: JSON.stringify({ note: approvalNote, scope_digest: run.summary?.awaiting_approval?.scope_digest }),
       });
       const payload = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(await parseApiError(response, `${decision} failed`));
@@ -343,7 +343,15 @@ export default function RingRolloutPage({ API, apiFetch, useInterval, toast }) {
                 <td>
                   {run?.summary?.awaiting_approval ? (
                     <>
-                      <button className="btn btn-sm btn-success" onClick={() => decideApproval(run, 'approve')} disabled={actionLoading}>Approve</button>
+                      <details style={{ marginBottom: 8 }}>
+                        <summary>Review exact approval scope ({run.summary.awaiting_approval.scope?.hosts?.length ?? 0} hosts)</summary>
+                        <div>Action: {run.summary.awaiting_approval.scope?.action || 'unknown'}</div>
+                        <div>Packages: {run.summary.awaiting_approval.scope?.packages?.join(', ') || 'All eligible packages'}</div>
+                        <div>Held packages: {run.summary.awaiting_approval.scope?.hold_packages?.join(', ') || 'None'}</div>
+                        <ul>{(run.summary.awaiting_approval.scope?.hosts || []).map(host => <li key={host.id}>#{host.id} · {host.ip} · {host.os} · tenant {host.tenant_id ?? 'unassigned'} · {host.management_mode}</li>)}</ul>
+                        <small style={{ overflowWrap: 'anywhere' }}>Scope digest: {run.summary.awaiting_approval.scope_digest || 'missing'}</small>
+                      </details>
+                      <button className="btn btn-sm btn-success" onClick={() => decideApproval(run, 'approve')} disabled={actionLoading || !run.summary.awaiting_approval.scope_digest || !approvalNote.trim()}>Approve exact scope</button>
                       <button className="btn btn-sm btn-danger" style={{ marginLeft: 8 }} onClick={() => decideApproval(run, 'reject')} disabled={actionLoading}>Reject</button>
                     </>
                   ) : '-'}

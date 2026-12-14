@@ -57,11 +57,14 @@ def _public_key_b64(priv) -> str:
 
 async def create_bundle(session: AsyncSession, job_id: Optional[str] = None,
                        tenant_id: Optional[str] = None,
-                       items: Optional[list[dict]] = None) -> EvidenceBundle:
+                       items: Optional[list[dict]] = None, *,
+                       require_signature: bool = False) -> EvidenceBundle:
     items = items or []
     # Validate the signing configuration and hash all items before the first
     # insert. The database requires a non-null bundle_hash.
     priv = _signing_key()
+    if require_signature and priv is None:
+        raise ValueError("Evidence signing key required")
     item_hashes = [_hash_payload(it.get("payload", {})) for it in items]
 
     # Serialize ledger appends across transactions in PostgreSQL. Keep the

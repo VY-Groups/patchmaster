@@ -21,6 +21,7 @@ from api.jobs_v2 import _ensure_patch_license_for_host
 from auth import require_role
 from database import async_session, get_db
 from evidence import create_bundle
+from rollout_authorization import issue_receipt, verify_receipt
 from gates.evaluator import evaluate_gates, decide, parse_gates
 from gates.model import GateStatus
 from models.db_models import (
@@ -70,6 +71,7 @@ class RingRolloutLaunchRequest(BaseModel):
 
 class RingApprovalDecisionRequest(BaseModel):
     note: str = ""
+    scope_digest: str | None = None
 
 
 class RingRolloutPolicyOut(BaseModel):
@@ -161,6 +163,8 @@ def _approval_scope(run, ring_index: int, hosts: list) -> dict:
     return {
         "run_id": run.id,
         "policy_id": run.policy_id,
+        "requester_id": payload.get("requester_id"),
+        "requester_role": payload.get("requester_role"),
         "ring_index": ring_index,
         "policy_digest": payload.get("policy_digest"),
         "action": run.action.value,
@@ -646,6 +650,23 @@ async def _execute_rollout_run(run_id: int) -> dict[str, Any]:
                         run.summary = {**current_summary, "error": "approved_scope_changed"}
                         await session.commit()
                         return {"status": "hold", "run_id": run_id, "error": "approved_scope_changed"}
+                    # An unsigned scope in mutable run metadata is not
+                    # authorization. Verify the signed receipt and current
+                    # identities before any jobs are inserted.
+                    if not isinstance(approved, dict):
+                        raise ValueError("missing approval receipt")
+                    receipt = approved.get("receipt")
+                    if not verify_receipt(receipt, run.id, idx, approved["digest"]):
+                        raise ValueError("invalid or expired approval receipt")
+                    requester_id = (run.request_payload or {}).get("requester_id")
+                    requester = await session.get(User, requester_id, populate_existing=True)
+                    approver = await session.get(User, receipt["body"]["approver_id"], populate_existing=True)
+                    if (not requester or not requester.is_active or requester.username != run.requested_by
+                            or requester.role.value != (run.request_payload or {}).get("requester_role")
+                            or requester.role not in {UserRole.admin, UserRole.operator}
+                            or not approver or not approver.is_active or approver.role != UserRole.admin
+                            or approver.id == requester.id):
+                        raise ValueError("approval identities no longer authorized")
                     completion_timeout = _job_completion_timeout(rollout_config)
                     # Recheck the policy after the pre-gates and lock all
                     # target rows before admitting jobs. Do not replay on a
@@ -978,6 +999,7 @@ async def launch_rollout(
             "hold_packages": list(body.hold_packages or []),
             "policy_digest": _policy_digest(policy),
             "requester_role": current_user.role.value,
+            "requester_id": current_user.id,
         },
         summary={},
     )
@@ -1034,9 +1056,21 @@ async def approve_rollout_checkpoint(
             or scope.get("dry_run") != bool(run.dry_run)
             or (not run.dry_run and not scope.get("hosts"))):
         raise HTTPException(409, "Approval scope changed; start a new run")
+    if body.scope_digest != awaiting["scope_digest"]:
+        raise HTTPException(409, "Approval must confirm the displayed scope digest")
+    if scope.get("requester_id") != (run.request_payload or {}).get("requester_id") or scope.get("requester_role") != (run.request_payload or {}).get("requester_role"):
+        raise HTTPException(409, "Requester scope changed")
+    requester_id = (run.request_payload or {}).get("requester_id")
+    if not isinstance(requester_id, int) or requester_id == current_user.id:
+        raise HTTPException(403, "Independent requester identity required")
+    try:
+        receipt = issue_receipt(run.id, ring_index, awaiting["scope_digest"], current_user.id)
+    except ValueError:
+        raise HTTPException(503, "Approval signing authority is unavailable") from None
     approved_scopes = dict(summary.get("approved_scopes") or {})
     approved_scopes[str(ring_index)] = {"digest": awaiting["scope_digest"],
-                                       "scope": scope, "approved_by": current_user.username}
+                                       "scope": scope, "approved_by": current_user.username,
+                                       "receipt": receipt}
     summary["approved_scopes"] = approved_scopes
     approved_rings = list(summary.get("approved_rings") or [])
     if ring_index not in approved_rings:
@@ -1068,11 +1102,11 @@ async def approve_rollout_checkpoint(
     )
     # Evidence must persist before any approved work is enqueued.
     await create_bundle(
-        db, job_id=str(run.id),
+        db, job_id=str(run.id), require_signature=True,
         items=[{"step": "approval", "kind": "approval_granted",
                 "payload": {"ring_index": ring_index, "by": current_user.username,
                             "note": body.note.strip(), "policy_digest": (run.request_payload or {}).get("policy_digest"),
-                            "scope_digest": awaiting["scope_digest"], "scope": scope}}],
+                            "scope_digest": awaiting["scope_digest"], "scope": scope, "receipt": receipt}}],
     )
     queue_job = stage_dispatch(run, current_user.username, "approval_resume")
     await db.commit()
