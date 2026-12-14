@@ -12,6 +12,7 @@ except ImportError:
     jsonify = request = None
 
 from . import _hub
+from .mutation_fence import fenced_storage_mutation
 
 
 
@@ -20,6 +21,7 @@ from . import _hub
 
 @_hub.app.route("/offline/upload", methods=["POST"])
 @_hub._require_auth
+@fenced_storage_mutation
 def offline_upload():
     try:
         files = request.files.getlist("file")
@@ -41,7 +43,9 @@ def offline_upload():
                 continue
             safe_name = os.path.basename(f.filename)
             dest = os.path.join(_hub.OFFLINE_DIR, safe_name)
-            if not os.path.realpath(dest).startswith(os.path.realpath(_hub.OFFLINE_DIR)):
+            if (not safe_name or os.path.islink(dest)
+                    or os.path.commonpath([os.path.realpath(dest), os.path.realpath(_hub.OFFLINE_DIR)])
+                    != os.path.realpath(_hub.OFFLINE_DIR)):
                 _hub.logger.warning(
                     f"offline_upload: path traversal attempt blocked for {safe_name}"
                 )
@@ -93,6 +97,7 @@ def _run_offline_task(
         "files": [os.path.basename(f) for f in pkg_files],
         "reboot_required": False,
         "post_script_output": "",
+        "execution_performed": False,
     }
     try:
         if auto_snapshot:
@@ -100,7 +105,14 @@ def _run_offline_task(
                 f"pre-offline-{int(time.time())}-{uuid.uuid4().hex[:8]}"
             )
             result["snapshot"] = snap
+            details = snap.get("details", {}) if isinstance(snap, dict) else {}
+            if (not isinstance(snap, dict) or snap.get("success") is not True
+                    or not snap.get("name") or type(details.get("packages_count")) is not int
+                    or details["packages_count"] <= 0):
+                result["error"] = "Required package snapshot unavailable"
+                return result
 
+        result["execution_performed"] = True
         rc, out = _hub.pkg_mgr.install(pkg_files, local=True)
         result["install_output"] += out
 
@@ -144,45 +156,34 @@ def _run_offline_task(
 @_hub.app.route("/offline/install", methods=["POST"])
 @_hub._require_auth
 def offline_install():
-    data = request.get_json(silent=True) or {}
-    auto_snapshot = data.get("auto_snapshot", True)
-    auto_rollback = data.get("auto_rollback", True)
-    auto_reboot = bool(data.get("auto_reboot", False))
-    post_patch_script = str(data.get("post_patch_script") or "").strip() or None
-    selected = data.get("files", [])
+    from .execution_authorization import verified_grant, consume_grant
+    from .artifact_execution import validate_payload, run_verified_artifacts
 
-    pkg_files = []
-    if selected:
-        for f in selected:
-            safe = os.path.basename(f)
-            full = os.path.join(_hub.OFFLINE_DIR, safe)
-            if os.path.exists(full) and os.path.realpath(full).startswith(
-                os.path.realpath(_hub.OFFLINE_DIR)
-            ):
-                pkg_files.append(full)
-    else:
-        for ext in ("*.deb", "*.rpm", "*.msi", "*.exe"):
-            pkg_files.extend(glob.glob(os.path.join(_hub.OFFLINE_DIR, ext)))
-
-    if not pkg_files:
-        return jsonify({"error": "no package files found"}), 400
-
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "Explicit signed artifact manifest required"}), 400
+    payload = {key: value for key, value in data.items() if key != "authorization"}
+    try:
+        validate_payload(payload)
+    except ValueError:
+        return jsonify({"error": "Invalid artifact manifest"}), 400
+    grant = data.get("authorization")
+    body = verified_grant(payload, grant, operation="offline_install")
+    if body is None:
+        return jsonify({"error": "Independent artifact authorization required"}), 403
     ok, msg = _hub.run_async_job(
-        "offline_install",
-        _run_offline_task,
-        pkg_files,
-        auto_snapshot,
-        auto_rollback,
-        auto_reboot,
-        post_patch_script,
+        "offline_install", run_verified_artifacts, payload, _run_offline_task,
+        execution_admission=lambda: consume_grant(payload, grant, operation="offline_install"),
     )
     if not ok:
         return jsonify({"error": msg}), 409
-    return jsonify({"status": "started", "job": "offline_install"})
+    return jsonify({"status": "started", "job": "offline_install",
+                    "execution_id": body["execution_id"]})
 
 
 @_hub.app.route("/offline/clear", methods=["POST"])
 @_hub._require_auth
+@fenced_storage_mutation
 def offline_clear():
     removed = []
     for ext in ("*.deb", "*.rpm", "*.msi", "*.exe"):

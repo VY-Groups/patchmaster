@@ -776,6 +776,10 @@ async def proxy_patch(
         payload, url, tls, headers = signed_patch_request(host, body, requester_id=user.id)
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from None
+    return await _dispatch_reserved_execution(db, host, user, payload, url, tls, headers)
+
+
+async def _dispatch_reserved_execution(db, host, user, payload, url, tls, headers):
     from sqlalchemy.dialects.postgresql import insert
     from models.db_models.patching import DirectExecution
 
@@ -866,7 +870,23 @@ async def proxy_offline_install(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(require_role(UserRole.admin, UserRole.operator)),
 ):
-    return await _post(host_ip, "/offline/install", body, db)
+    from execution_authority import authorized_offline_request
+    from api.jobs_v2 import _ensure_patch_license_for_host
+
+    if not _is_valid_ip(host_ip):
+        raise HTTPException(400, "Invalid agent address")
+    if user.role != UserRole.admin:
+        raise HTTPException(403, "Signed artifact installation requires an administrator")
+    hosts = (await db.execute(select(Host).where(Host.ip == host_ip))).scalars().all()
+    if len(hosts) != 1:
+        raise HTTPException(409, "Unique registered agent identity required")
+    host = hosts[0]
+    _ensure_patch_license_for_host(host)
+    try:
+        payload, url, tls, headers = authorized_offline_request(host, body, requester_id=user.id)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from None
+    return await _dispatch_reserved_execution(db, host, user, payload, url, tls, headers)
 
 
 @router.post("/{host_ip}/offline/clear")

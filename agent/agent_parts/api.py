@@ -30,6 +30,7 @@ except ImportError:  # Flask is optional until the API server runs (agent.py par
     jsonify = request = send_file = secure_filename = None
 
 from . import _hub
+from .mutation_fence import fenced_storage_mutation
 from .managers import AptManager, DnfManager
 
 @_hub.app.route("/job/status")
@@ -279,6 +280,7 @@ def software_queue_list():
 
 @_hub.app.route("/software/queue", methods=["POST"])
 @_hub._require_auth
+@fenced_storage_mutation
 def software_queue_add():
     data = request.get_json(silent=True) or {}
     action = str(data.get("action") or "install").strip().lower()
@@ -302,6 +304,7 @@ def software_queue_add():
 
 @_hub.app.route("/software/queue", methods=["DELETE"])
 @_hub._require_auth
+@fenced_storage_mutation
 def software_queue_clear():
     _hub._save_shutdown_queue([])
     return jsonify({"status": "cleared"})
@@ -471,6 +474,7 @@ def packages_installed():
 
 @_hub.app.route("/packages/refresh", methods=["POST"])
 @_hub._require_auth
+@fenced_storage_mutation
 def packages_refresh():
     """Refresh package cache."""
     rc, out = _hub.pkg_mgr.refresh()
@@ -536,7 +540,7 @@ def packages_uris():
 
 @_hub.app.route("/status")
 def status():
-    return jsonify(_hub.JOB_STATUS)
+    return job_status()
 
 
 @_hub.app.route("/job/history")
@@ -548,7 +552,9 @@ def job_history():
             with open(log_file, "r") as f:
                 for line in f:
                     try:
-                        jobs.append(json.loads(line))
+                        event = json.loads(line)
+                        if isinstance(event, dict) and not event.get("execution_id"):
+                            jobs.append(event)
                     except (json.JSONDecodeError, ValueError):
                         # Skip malformed JSON lines
                         pass
@@ -607,6 +613,7 @@ def restore_url():
 
 @_hub.app.route("/cleanup", methods=["POST"])
 @_hub._require_auth
+@fenced_storage_mutation
 def cleanup_resources():
     """Delete old snapshots and offline packages."""
     data = request.get_json(silent=True) or {}

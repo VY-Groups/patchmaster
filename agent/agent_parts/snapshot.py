@@ -19,6 +19,7 @@ except ImportError:
     jsonify = request = None
 
 from . import _hub
+from .mutation_fence import fenced_storage_mutation
 from .managers import (
     ApkManager,
     AptManager,
@@ -601,6 +602,7 @@ def _restore_full_snapshot(meta, snap_dir):
 
 @_hub.app.route("/snapshot/create", methods=["POST"])
 @_hub._require_auth
+@fenced_storage_mutation
 def api_create_snapshot():
     data = request.get_json(silent=True) or {}
     mode = data.get("mode") or "packages"
@@ -610,8 +612,13 @@ def api_create_snapshot():
         backup_target = backup_target.strip()
     else:
         backup_target = None
+    name = data.get("name")
+    if name is not None and _safe_snapshot_name(name) is None:
+        return jsonify({"error": "Invalid snapshot name"}), 400
+    if name is not None and os.path.lexists(os.path.join(_hub.SNAPSHOT_DIR, name)):
+        return jsonify({"error": "Snapshot already exists"}), 409
     result = _create_snapshot(
-        data.get("name"),
+        name,
         mode=mode,
         selected_services=services,
         windows_backup_target=backup_target,
@@ -691,13 +698,16 @@ def api_rollback_snapshot():
 
 @_hub.app.route("/snapshot/delete", methods=["POST"])
 @_hub._require_auth
+@fenced_storage_mutation
 def api_delete_snapshot():
     data = request.get_json(silent=True) or {}
     name = _safe_snapshot_name(data.get("name"))
     if not name:
         return jsonify({"error": "valid snapshot name required"}), 400
     snap_dir = os.path.join(_hub.SNAPSHOT_DIR, name)
-    if not os.path.realpath(snap_dir).startswith(os.path.realpath(_hub.SNAPSHOT_DIR)):
+    if (os.path.islink(snap_dir)
+            or os.path.commonpath([os.path.realpath(snap_dir), os.path.realpath(_hub.SNAPSHOT_DIR)])
+            != os.path.realpath(_hub.SNAPSHOT_DIR)):
         return jsonify({"error": "invalid snapshot name"}), 400
     if os.path.isdir(snap_dir):
         shutil.rmtree(snap_dir)

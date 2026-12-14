@@ -8,7 +8,8 @@ import re
 import ssl
 import time
 
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
 DOMAIN = b"PatchMaster/agent-patch-execution/v1\x00"
 ID = re.compile(r"[0-9a-f]{32}")
@@ -101,3 +102,35 @@ def signed_patch_request(host, request, *, requester_id):
         "body": body, "signature": base64.b64encode(key.sign(canonical(body))).decode("ascii"),
     }
     return payload, origin + "/patch/execute", tls, headers
+
+
+def authorized_offline_request(host, request, *, requester_id):
+    """Forward only an independently signed artifact manifest, never sign uploads."""
+    try:
+        if not isinstance(request, dict) or set(request) != {"execution_id", "artifacts", "authorization"}:
+            raise ValueError("Explicit artifact authorization required")
+        payload = {key: value for key, value in request.items() if key != "authorization"}
+        grant = request["authorization"]
+        body = grant["body"]
+        if set(grant) != {"body", "signature"} or set(body) != {
+            "version", "operation", "agent_id", "execution_id", "requester_id",
+            "payload_sha256", "issued_at", "expires_at",
+        }:
+            raise ValueError("Invalid artifact authorization")
+        if (type(body["version"]) is not int or body["version"] != 1
+                or body["operation"] != "offline_install" or body["agent_id"] != host.agent_id
+                or not isinstance(payload["execution_id"], str) or not ID.fullmatch(payload["execution_id"])
+                or body["execution_id"] != payload["execution_id"]
+                or type(body["requester_id"]) is not int or body["requester_id"] != requester_id
+                or body["payload_sha256"] != hashlib.sha256(_json(payload)).hexdigest()
+                or type(body["issued_at"]) is not int or type(body["expires_at"]) is not int
+                or not body["issued_at"] <= int(time.time()) < body["expires_at"]
+                or not 0 < body["expires_at"] - body["issued_at"] <= 300):
+            raise ValueError("Artifact authorization scope mismatch")
+        raw = base64.b64decode(os.environ.get("PM_AGENT_ARTIFACT_PUBLIC_KEY", ""), validate=True)
+        Ed25519PublicKey.from_public_bytes(raw).verify(
+            base64.b64decode(grant["signature"], validate=True), canonical(body))
+    except (TypeError, ValueError, KeyError, InvalidSignature, AttributeError, OverflowError):
+        raise ValueError("Independent artifact authorization required") from None
+    origin, tls, headers = trusted_agent_transport(host)
+    return request, origin + "/offline/install", tls, headers

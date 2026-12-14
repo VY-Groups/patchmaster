@@ -84,3 +84,19 @@ payload digest, and the configured TLS destination. A missing observation
 remains uncertain. Reboot initiation is not successful post-reboot
 verification. These are TLS-authenticated receipts, not independently
 signed recovery attestations. No automatic retry or fence clearing occurs.
+
+
+## Signed offline artifacts
+
+Offline install now requires an explicit nonempty list of names, sizes and
+SHA-256 digests signed by an independent artifact authority (configured
+PM_AGENT_ARTIFACT_PUBLIC_KEY at controller and agent). The operation is
+offline_install in the same versioned execution grant format. Both ends
+verify the grant, and the agent stages exact verified bytes under the
+protected state directory before requiring a successful package snapshot.
+The controller never signs caller uploads. Reuse the durable execution
+status endpoint for offline outcomes. Upload and cleanup, snapshot
+create/delete, queue changes and package-cache refresh share the crash
+fence. Other synchronous mutation APIs and backup worker are not yet
+unified. Artifact signing UI, automatic artifact distribution, backup
+artifact restore and independent post-reboot attestation remain pending.
