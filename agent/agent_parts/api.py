@@ -6,6 +6,7 @@ Handlers register on the ONE app object the hub published and read all hub
 state through the _hub proxy at call time.
 """
 import glob
+import hmac
 import json
 import os
 import platform
@@ -33,7 +34,34 @@ from .managers import AptManager, DnfManager
 
 @_hub.app.route("/job/status")
 def job_status():
+    if _hub.JOB_STATUS.get("execution_id"):
+        return jsonify({key: _hub.JOB_STATUS.get(key) for key in
+                        ("state", "current_job", "progress", "started_at")})
     return jsonify(_hub.JOB_STATUS)
+
+
+@_hub.app.route("/job/executions/<execution_id>")
+@_hub._require_auth
+def execution_result(execution_id):
+    """Only the registered host token can read correlated execution evidence."""
+    from .execution_authorization import read_execution_result
+    try:
+        with open(os.path.join(_hub.STATE_DIR, "token"), encoding="utf-8") as handle:
+            token = handle.read().strip()
+    except OSError:
+        return jsonify({"error": "Registered host token unavailable"}), 503
+    provided = request.headers.get("Authorization", "")
+    if not token or not hmac.compare_digest(provided.encode("utf-8"),
+                                            ("Bearer " + token).encode("utf-8")):
+        return jsonify({"error": "Registered host token required"}), 403
+    try:
+        with _hub._JOB_ADMISSION_LOCK:
+            result = read_execution_result(execution_id)
+        return jsonify(result)
+    except FileNotFoundError:
+        return jsonify({"error": "Execution not observed"}), 404
+    except (OSError, ValueError, TypeError, AttributeError):
+        return jsonify({"error": "Execution evidence unavailable"}), 409
 
 
 @_hub.app.route("/job/reset", methods=["POST"])

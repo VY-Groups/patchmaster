@@ -34,6 +34,7 @@ ROUTES = [
     ("/devops/run", ["POST"]),
     ("/health", ["GET"]),
     ("/history", ["GET"]),
+    ("/job/executions/<execution_id>", ["GET"]),
     ("/job/history", ["GET"]),
     ("/job/reset", ["POST"]),
     ("/job/status", ["GET"]),

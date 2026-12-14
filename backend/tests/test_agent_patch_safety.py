@@ -199,5 +199,14 @@ def test_signed_patch_grant_rejects_tamper_and_durable_replay(monkeypatch, tmp_p
     assert (tmp_path / ("execution-used-" + "a" * 32)).exists()
     assert agent.JOB_STATUS["execution_id"] == "a" * 32
     monkeypatch.setattr(agent, "JOB_STATUS", {"state": "idle"})
+    # Durable result retrieval does not depend on in-memory JOB_STATUS.
+    result = auth.read_execution_result("a" * 32)
+    assert result["state"] == "success"
+    assert result["payload_sha256"] == body["payload_sha256"]
+    assert result["host_fenced"] is False
+    (tmp_path / "token").write_text("test-token", encoding="utf-8")
+    route = "/job/executions/" + "a" * 32
+    assert client.get(route).status_code == 401
+    assert client.get(route, headers=headers).get_json()["state"] == "success"
     assert send({**payload, "authorization": grant}).status_code == 409
     work.assert_called_once()

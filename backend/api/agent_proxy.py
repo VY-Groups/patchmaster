@@ -776,6 +776,21 @@ async def proxy_patch(
         payload, url, tls, headers = signed_patch_request(host, body, requester_id=user.id)
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from None
+    from sqlalchemy.dialects.postgresql import insert
+    from models.db_models.patching import DirectExecution
+
+    execution_id = payload["execution_id"]
+    digest = payload["authorization"]["body"]["payload_sha256"]
+    admitted = await db.execute(insert(DirectExecution).values(
+        execution_id=execution_id, host_id=host.id, agent_id=host.agent_id,
+        tenant_id=host.tenant_id, requester_id=user.id, payload_sha256=digest,
+        created_at=_utcnow(),
+    ).on_conflict_do_nothing(index_elements=["execution_id"]).returning(DirectExecution.execution_id))
+    if admitted.scalar_one_or_none() is None:
+        await db.rollback()
+        raise HTTPException(409, "Execution ID already reserved; query execution status instead")
+    # A commit precedes all network activity. Never replay an ambiguous reservation.
+    await db.commit()
     try:
         async with httpx.AsyncClient(timeout=120.0, verify=tls,
                                      follow_redirects=False, trust_env=False) as client:
@@ -790,6 +805,48 @@ async def proxy_patch(
         return result
     except (httpx.HTTPError, ValueError):
         raise HTTPException(502, "Agent outcome uncertain; reconcile the execution ID") from None
+
+
+@router.get("/{host_ip}/patch/executions/{execution_id}")
+async def proxy_execution_result(
+    host_ip: str,
+    execution_id: str,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(require_role(UserRole.admin)),
+):
+    from execution_authority import trusted_agent_transport
+    from models.db_models.patching import DirectExecution
+
+    if not _is_valid_ip(host_ip) or not re.fullmatch(r"[0-9a-f]{32}", execution_id):
+        raise HTTPException(422, "Invalid execution identity")
+    admission = await db.get(DirectExecution, execution_id)
+    if admission is None:
+        raise HTTPException(404, "Execution not reserved")
+    host = await db.get(Host, admission.host_id)
+    if (host is None or host.ip != host_ip or host.agent_id != admission.agent_id
+            or host.tenant_id != admission.tenant_id):
+        raise HTTPException(409, "Registered execution identity changed")
+    try:
+        origin, tls, headers = trusted_agent_transport(host)
+        async with httpx.AsyncClient(timeout=30.0, verify=tls,
+                                     follow_redirects=False, trust_env=False) as client:
+            response = await client.get(origin + "/job/executions/" + execution_id,
+                                        headers=headers)
+        if response.status_code == 404:
+            return {"execution_id": execution_id, "state": "uncertain", "success": False}
+        if response.status_code != 200:
+            raise ValueError("Agent evidence unavailable")
+        result = response.json()
+        if (not isinstance(result, dict) or result.get("execution_id") != execution_id
+                or result.get("agent_id") != admission.agent_id
+                or result.get("payload_sha256") != admission.payload_sha256
+                or result.get("state") not in ("running", "uncertain", "success", "failed", "reboot_pending")
+                or type(result.get("success")) is not bool
+                or result["success"] != (result["state"] == "success")):
+            raise ValueError("Agent evidence does not match controller admission")
+        return result
+    except (httpx.HTTPError, ValueError):
+        raise HTTPException(502, "Execution evidence unavailable; do not redispatch") from None
 
 
 # --- Offline ---

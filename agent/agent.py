@@ -717,6 +717,12 @@ def run_async_job(job_type, target_func, *args, execution_admission=None, **kwar
                         if execution_id is not None:
                             event["execution_id"] = execution_id
                         record_job(event)
+                        if execution_id is not None:
+                            if __package__:
+                                from .agent_parts.execution_authorization import persist_execution_result
+                            else:
+                                from agent_parts.execution_authorization import persist_execution_result
+                            persist_execution_result(execution_id, state, result)
                         # Only a successful or explicitly read-only operation
                         # releases the fence. Failed/uncertain mutation stays
                         # fenced until independently reconciled.

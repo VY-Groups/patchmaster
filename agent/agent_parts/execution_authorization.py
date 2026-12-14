@@ -5,6 +5,7 @@ import json
 import os
 import re
 import time
+import tempfile
 
 from . import _hub
 
@@ -71,9 +72,68 @@ def consume_grant(payload, grant):
     except FileExistsError:
         raise ValueError("Execution already consumed") from None
     with os.fdopen(fd, "w", encoding="utf-8") as receipt:
-        json.dump({"execution_id": execution_id, "payload_sha256": body["payload_sha256"],
+        json.dump({"execution_id": execution_id, "agent_id": body["agent_id"],
+                   "payload_sha256": body["payload_sha256"],
                    "grant_sha256": hashlib.sha256(canonical(body)).hexdigest()}, receipt)
         receipt.flush()
         os.fsync(receipt.fileno())
     _hub._sync_execution_directory()
     return execution_id
+
+
+def _read_admission(execution_id):
+    if not isinstance(execution_id, str) or not ID.fullmatch(execution_id):
+        raise ValueError("Invalid execution identity")
+    path = os.path.join(_hub.STATE_DIR, "execution-used-" + execution_id)
+    with open(path, encoding="utf-8") as handle:
+        record = json.load(handle)
+    if (record.get("execution_id") != execution_id
+            or record.get("agent_id") != os.environ.get("PM_AGENT_EXECUTION_ID")
+            or not re.fullmatch(r"[0-9a-f]{64}", record.get("payload_sha256", ""))):
+        raise ValueError("Invalid execution admission")
+    return record
+
+
+def persist_execution_result(execution_id, state, result):
+    """Write a bounded, correlated outcome before releasing the worker fence."""
+    admission = _read_admission(execution_id)
+    reboot_pending = (result.get("reboot_scheduled") is True
+                      or result.get("status") in ("reboot_scheduled", "shutdown_scheduled"))
+    receipt = {**admission, "state": "reboot_pending" if reboot_pending else state,
+               "completed_at": int(time.time()),
+               "success": state == "success" and not reboot_pending,
+               "execution_performed": result.get("execution_performed") is True,
+               "rollback_verified": isinstance(result.get("rollback"), dict)
+                                    and result["rollback"].get("verified") is True
+                                    and result["rollback"].get("success") is True}
+    fd, temporary = tempfile.mkstemp(prefix=".execution-result-", dir=_hub.STATE_DIR)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(receipt, handle, allow_nan=False)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, os.path.join(_hub.STATE_DIR, "execution-result-" + execution_id))
+        _hub._sync_execution_directory()
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def read_execution_result(execution_id):
+    admission = _read_admission(execution_id)
+    try:
+        with open(os.path.join(_hub.STATE_DIR, "execution-result-" + execution_id),
+                  encoding="utf-8") as handle:
+            result = json.load(handle)
+    except FileNotFoundError:
+        running = (_hub.JOB_STATUS.get("execution_id") == execution_id
+                   and _hub.JOB_STATUS.get("state") == "running")
+        result = {**admission, "state": "running" if running else "uncertain",
+                  "success": False}
+    if (not isinstance(result, dict) or any(result.get(key) != value for key, value in admission.items())
+            or result.get("state") not in ("running", "uncertain", "success", "failed", "reboot_pending")
+            or type(result.get("success")) is not bool
+            or result["success"] != (result["state"] == "success")):
+        raise ValueError("Invalid execution outcome")
+    result["host_fenced"] = os.path.lexists(os.path.join(_hub.STATE_DIR, "patch-execution.active"))
+    return result

@@ -69,3 +69,18 @@ and correlated result integration. Direct administrator authorization is
 not independent two-person rollout approval. Other mutation endpoints,
 UI migration, key lifecycle, authenticated correlated result retrieval
 and real TLS/OS acceptance remain pending.
+
+
+## Correlated execution evidence
+
+The controller reserves an execution ID in PostgreSQL and commits the
+host, tenant, requester and signed payload digest before its first HTTPS
+mutation request. A repeated ID is refused even if no response was
+received. The administrator reads /api/agent/{host_ip}/patch/executions/{id}
+rather than redispatching. The agent result is persisted atomically before
+fence release and can be retrieved after process restart. It is available
+only via the registered host token; the controller verifies host identity,
+payload digest, and the configured TLS destination. A missing observation
+remains uncertain. Reboot initiation is not successful post-reboot
+verification. These are TLS-authenticated receipts, not independently
+signed recovery attestations. No automatic retry or fence clearing occurs.

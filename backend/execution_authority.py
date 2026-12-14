@@ -27,6 +27,32 @@ def canonical(body):
     return DOMAIN + _json(body)
 
 
+def trusted_agent_transport(host):
+    """Resolve a controller-configured HTTPS origin and registered token."""
+    identity, token = host.agent_id, host.agent_token
+    if (not isinstance(identity, str) or not identity.strip()
+            or not isinstance(token, str) or not token.strip()):
+        raise ValueError("Registered agent identity required")
+    try:
+        address = ipaddress.ip_address(host.ip)
+        if "%" in host.ip:
+            raise ValueError("Scoped address")
+        trust = json.loads(os.environ.get("PM_AGENT_EXECUTION_TLS_MAP", "{}"))
+        entry = trust[identity]
+        if set(entry) != {"ip", "port", "ca_file"} or ipaddress.ip_address(entry["ip"]) != address:
+            raise ValueError("Trust entry mismatch")
+        port, ca_file = entry["port"], entry["ca_file"]
+        if type(port) is not int or not 1 <= port <= 65535 or not os.path.isabs(ca_file):
+            raise ValueError("Invalid TLS configuration")
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        tls.minimum_version = ssl.TLSVersion.TLSv1_2
+        tls.load_verify_locations(cafile=ca_file)
+    except (KeyError, TypeError, ValueError, OSError, AttributeError):
+        raise ValueError("Per-agent execution TLS trust unavailable") from None
+    authority = f"[{address}]" if address.version == 6 else str(address)
+    return f"https://{authority}:{port}", tls, {"Authorization": "Bearer " + token.strip()}
+
+
 def signed_patch_request(host, request, *, requester_id):
     """Only call after RBAC, registered identity and current license checks.
 
@@ -58,25 +84,12 @@ def signed_patch_request(host, request, *, requester_id):
             or not isinstance(token, str) or not token.strip()
             or type(requester_id) is not int or requester_id <= 0):
         raise ValueError("Registered agent and requester identity required")
+    origin, tls, headers = trusted_agent_transport(host)
     try:
-        address = ipaddress.ip_address(host.ip)
-        if "%" in host.ip:
-            raise ValueError("Scoped address")
-        trust = json.loads(os.environ.get("PM_AGENT_EXECUTION_TLS_MAP", "{}"))
-        entry = trust[identity]
-        if set(entry) != {"ip", "port", "ca_file"} or ipaddress.ip_address(entry["ip"]) != address:
-            raise ValueError("Trust entry mismatch")
-        port = entry["port"]
-        ca_file = entry["ca_file"]
-        if type(port) is not int or not 1 <= port <= 65535 or not os.path.isabs(ca_file):
-            raise ValueError("Invalid TLS configuration")
-        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        tls.minimum_version = ssl.TLSVersion.TLSv1_2
-        tls.load_verify_locations(cafile=ca_file)
         seed = base64.b64decode(os.environ.get("PM_AGENT_EXECUTION_SIGNING_KEY", ""), validate=True)
         key = Ed25519PrivateKey.from_private_bytes(seed)
-    except (KeyError, TypeError, ValueError, OSError, AttributeError):
-        raise ValueError("Per-agent execution signing or TLS trust unavailable") from None
+    except (ValueError, TypeError):
+        raise ValueError("Execution signing authority unavailable") from None
     payload = dict(request)
     payload["dry_run"] = False
     issued = int(time.time())
@@ -87,7 +100,4 @@ def signed_patch_request(host, request, *, requester_id):
     payload["authorization"] = {
         "body": body, "signature": base64.b64encode(key.sign(canonical(body))).decode("ascii"),
     }
-    authority = f"[{address}]" if address.version == 6 else str(address)
-    return payload, f"https://{authority}:{port}/patch/execute", tls, {
-        "Authorization": "Bearer " + token.strip(),
-    }
+    return payload, origin + "/patch/execute", tls, headers
