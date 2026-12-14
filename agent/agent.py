@@ -632,46 +632,79 @@ def record_job(job_data):
     """Log job history to disk (simple JSON lines)."""
     with open(os.path.join(LOG_DIR, "jobs.jsonl"), "a") as f:
         f.write(json.dumps(job_data) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+
+
+_JOB_ADMISSION_LOCK = threading.Lock()
+
+
+def _claim_patch_execution():
+    """Exclusive persistent crash fence for this agent's patch worker.
+
+    A surviving marker means remote effects may have occurred. Never replay
+    merely because the process restarted. Only an operator with verified
+    recovery evidence may clear an interrupted marker.
+    """
+    path = os.path.join(STATE_DIR, "patch-execution.active")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as marker:
+        json.dump({"started_at": time.time(), "pid": os.getpid()}, marker)
+        marker.flush()
+        os.fsync(marker.fileno())
+    return path
 
 
 def run_async_job(job_type, target_func, *args, **kwargs):
-    """Run a job in a background thread."""
-    if JOB_STATUS["state"] == "running":
-        return False, "Another job is already running"
+    """Atomically admit one worker; never replay an interrupted patch."""
+    with _JOB_ADMISSION_LOCK:
+        if JOB_STATUS["state"] == "running":
+            return False, "Another job is already running"
+        fence = None
+        if job_type == "patch":
+            try:
+                fence = _claim_patch_execution()
+            except OSError:
+                return False, "Patch execution fence exists or is unavailable; reconciliation required"
+        JOB_STATUS.update(state="running", current_job=job_type, started_at=time.time(),
+                          progress=0, log=[], last_result=None)
 
-    def wrapper():
-        JOB_STATUS["state"] = "running"
-        JOB_STATUS["current_job"] = job_type
-        JOB_STATUS["started_at"] = time.time()
-        JOB_STATUS["progress"] = 0
-        JOB_STATUS["log"] = []
+        def wrapper():
+            result = {"success": False, "error": "Worker did not complete"}
+            state = "failed"
+            try:
+                result = _normalize_job_result(target_func(*args, **kwargs))
+                state = "success" if result.get("success") is True else "failed"
+            except Exception:
+                result = {"success": False, "error": "Worker execution failed"}
+            finally:
+                with _JOB_ADMISSION_LOCK:
+                    try:
+                        record_job({"type": job_type, "status": state, "result": result,
+                                    "ts": time.time()})
+                        # Only a successful or explicitly read-only operation
+                        # releases the fence. Failed/uncertain mutation stays
+                        # fenced until independently reconciled.
+                        if fence and (state == "success" or result.get("execution_performed") is False):
+                            os.unlink(fence)
+                    except Exception:
+                        state = "failed"
+                        result = {"success": False, "error": "Durable result or fence release failed",
+                                  "reconciliation_required": True}
+                    JOB_STATUS.update(state=state, last_result=result, progress=100)
+
         try:
-            result = _normalize_job_result(target_func(*args, **kwargs))
-            JOB_STATUS["state"] = "success" if result.get("success") else "failed"
-            JOB_STATUS["last_result"] = result
-        except Exception as e:
-            JOB_STATUS["state"] = "failed"
-            JOB_STATUS["last_result"] = {"error": str(e)}
-            JOB_STATUS["log"].append(f"Critical Error: {str(e)}")
-        finally:
-            JOB_STATUS["progress"] = 100
-            record_job(
-                {
-                    "type": job_type,
-                    "status": JOB_STATUS["state"],
-                    "result": JOB_STATUS["last_result"],
-                    "ts": time.time(),
-                }
-            )
-            # Reset to idle after a short delay or let client acknowledge?
-            # For simplicity, we stay in success/failed state until next job starts,
-            # but maybe auto-reset is risky if client misses it.
-            # We'll rely on client polling to see 'success' then stop polling.
-            # We can set state to idle on next job request start check.
-            pass
-
-    t = threading.Thread(target=wrapper)
-    t.start()
+            threading.Thread(target=wrapper).start()
+        except Exception:
+            # No thread started, so no mutation occurred.
+            if fence:
+                try:
+                    os.unlink(fence)
+                except OSError:
+                    pass
+            JOB_STATUS.update(state="failed", progress=100,
+                              last_result={"success": False, "error": "Worker could not start"})
+            return False, "Worker could not start"
     return True, "Job started"
 
 
