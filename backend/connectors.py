@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import ipaddress
+import os
+
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any, Optional
@@ -72,7 +75,74 @@ class UnavailableConnector(Connector):
 
 
 class AgentConnector(UnavailableConnector):
+    """Authenticated Linux agent read operations over a configured TLS endpoint.
+
+    Existing agents listen on HTTP; operators must provision a trusted TLS
+    reverse proxy on each managed host before enabling this connector.
+    """
     transport = "agent"
+
+    def __init__(self, host=None, timeout: int = 60):
+        super().__init__(host, timeout)
+        self._client = None
+
+    async def connect(self) -> bool:
+        await self.close()
+        token = getattr(self.host, "agent_token", None)
+        if not getattr(self.host, "id", None) or not isinstance(token, str) or not token.strip():
+            return False
+        if "win" in str(getattr(self.host, "os", "")).lower():
+            return False  # existing Windows /run is cmd.exe, not PowerShell
+        try:
+            import httpx
+            address = ipaddress.ip_address(self.host.ip)
+            port = int(os.environ["PM_AGENT_HTTPS_PORT"])
+            if not 1 <= port <= 65535:
+                return False
+            authority = f"[{address}]" if address.version == 6 else str(address)
+            self._client = httpx.AsyncClient(
+                base_url=f"https://{authority}:{port}", verify=True,
+                trust_env=False, follow_redirects=False, timeout=self.timeout,
+                headers={"Authorization": f"Bearer {token.strip()}"})
+            probe = await self._execute("echo patchmaster-ready")
+            if probe.ok and probe.stdout.strip() == "patchmaster-ready":
+                return True
+        except Exception:
+            pass
+        await self.close()
+        return False
+
+    async def _execute(self, command: str) -> CommandResult:
+        if self._client is None:
+            return CommandResult(exit_code=1, ok=False, stderr="Agent connection unavailable")
+        try:
+            timeout = min(300, max(1, self.timeout - 5))
+            response = await self._client.post("/run", json={"command": command, "timeout": timeout})
+            if response.status_code == 200:
+                body = response.json()
+                rc, output = body.get("rc"), body.get("output")
+                if type(rc) is int and isinstance(output, str):
+                    return CommandResult(exit_code=rc, stdout=output, ok=rc == 0)
+        except Exception:
+            pass
+        return CommandResult(exit_code=1, ok=False, stderr="Agent request failed")
+
+    async def run(self, template, params=None) -> CommandResult:
+        from command_templates import get_template
+        allowed = {get_template("linux", name)
+                   for name in ("list_packages", "reboot_required")}
+        if template not in allowed or params:
+            return CommandResult(exit_code=1, ok=False,
+                                 stderr="Agent operation not enabled")
+        return await self._execute(template)
+
+    async def facts(self) -> dict:
+        return {"transport": "agent", "available": self._client is not None}
+
+    async def close(self) -> None:
+        client, self._client = self._client, None
+        if client is not None:
+            await client.aclose()
 
 
 class SshConnector(Connector):

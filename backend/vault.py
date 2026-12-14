@@ -56,8 +56,9 @@ class EnvMasterKeyProvider(VaultProvider):
                 except OSError:
                     raw = None
         if not raw:
-            # deterministic dev fallback (NOT for production) — warn
-            raw = "dev-master-key-change-me"
+            raise ValueError("Vault master key is not configured")
+        if raw == "dev-master-key-change-me":
+            raise ValueError("Insecure vault master key is not permitted")
         # derive a 32-byte key
         digest = hashlib.sha256(raw.encode("utf-8")).digest()
         self._fernet = Fernet(base64.urlsafe_b64encode(digest))
@@ -131,6 +132,32 @@ class CredentialVault:
         best = max(candidates, key=lambda r: SCOPE_ORDER.get(r.scope, 0))
         try:
             return self.decrypt(best.wrapped_dek.encode(), best.ciphertext.encode())
+        except Exception:
+            return None
+
+    async def retrieve_for_host(self, session, credential_id: int,
+                                credential_type: str, host) -> Optional[str]:
+        """Resolve an explicitly selected credential for one authorized host.
+
+        Caller must already have authorized the host. Never use a global
+        credential, a different tenant, or an expired credential here.
+        """
+        host_id = getattr(host, "id", None)
+        if host_id is None:
+            return None
+        row = await session.get(Credential, credential_id)
+        if (row is None or row.credential_type != credential_type
+                or row.scope != "host" or row.scope_id != str(host_id)
+                or row.tenant_id != getattr(host, "tenant_id", None)):
+            return None
+        expiry = row.expires_at
+        if expiry is not None:
+            if expiry.tzinfo is None:
+                expiry = expiry.replace(tzinfo=timezone.utc)
+            if expiry <= datetime.now(timezone.utc):
+                return None
+        try:
+            return self.decrypt(row.wrapped_dek.encode(), row.ciphertext.encode())
         except Exception:
             return None
 

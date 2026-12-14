@@ -25,11 +25,9 @@ def test_different_keys_fail():
     v1 = CredentialVault(EnvMasterKeyProvider(master_key="key-a"))
     v2 = CredentialVault(EnvMasterKeyProvider(master_key="key-b"))
     wrapped, ct = v1.encrypt("x")
-    try:
+    from cryptography.fernet import InvalidToken
+    with pytest.raises(InvalidToken):
         v2.decrypt(wrapped, ct)
-        assert False, "expected failure"
-    except Exception:
-        pass
 
 
 def test_store_and_retrieve_scope():
@@ -55,3 +53,35 @@ def test_test_credential_empty():
     v = CredentialVault()
     assert v.test_credential("ssh_password", "")["ok"] is False
     assert v.test_credential("ssh_password", "x")["ok"] is True
+
+def test_missing_vault_key_refused(monkeypatch):
+    monkeypatch.delenv("PM_MASTER_KEY", raising=False)
+    monkeypatch.delenv("PM_MASTER_KEY_FILE", raising=False)
+    with pytest.raises(ValueError, match="not configured"):
+        EnvMasterKeyProvider()
+
+
+def test_vault_host_scope_and_expiry():
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    async def main():
+        v = CredentialVault(EnvMasterKeyProvider(master_key="unit-test-key"))
+        wrapped, ct = v.encrypt("test-secret")
+        host = SimpleNamespace(id=7, tenant_id=1)
+        row = SimpleNamespace(credential_type="ssh_password", scope="host",
+                              scope_id="7", tenant_id=1, expires_at=None,
+                              wrapped_dek=wrapped.decode(), ciphertext=ct.decode())
+        session = AsyncMock()
+        session.get.return_value = row
+        assert await v.retrieve_for_host(session, 1, "ssh_password", host) == "test-secret"
+        row.tenant_id = 2
+        assert await v.retrieve_for_host(session, 1, "ssh_password", host) is None
+        row.tenant_id = 1
+        row.scope_id = "8"
+        assert await v.retrieve_for_host(session, 1, "ssh_password", host) is None
+        row.scope_id = "7"
+        row.expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+        assert await v.retrieve_for_host(session, 1, "ssh_password", host) is None
+    _run(main())

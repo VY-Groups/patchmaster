@@ -82,7 +82,7 @@ def test_ssh_verified_connection_executes_and_transfers(monkeypatch):
 
 
 def test_unimplemented_transports_refuse_operations():
-    for mode in ("agent", "relay"):
+    for mode in ("relay",):
         conn = connector_for(SimpleNamespace(ip="192.0.2.10"), mode=mode)
         assert not _run(conn.connect())
         assert not _run(conn.run("list_packages")).ok
@@ -132,3 +132,39 @@ def test_winrm_negotiate_error_flag_is_not_success(monkeypatch):
     assert factory.call_args.kwargs["ssl"] is True
     assert factory.call_args.kwargs["cert_validation"] is True
     assert not _run(conn.run("Get-WindowsPackage")).ok
+
+
+def test_agent_connector_authenticated_https(monkeypatch):
+    import httpx
+    from command_templates import get_template
+    calls = []
+
+    async def main():
+        def handler(request):
+            calls.append(request)
+            assert request.url.scheme == "https"
+            assert request.headers["Authorization"] == "Bearer per-host-test"
+            import json
+            command = json.loads(request.content)["command"]
+            output = "patchmaster-ready" if command.startswith("echo ") else "packages"
+            return httpx.Response(200, json={"rc": 0, "output": output})
+
+        original = httpx.AsyncClient
+        def factory(**kwargs):
+            assert kwargs["verify"] is True
+            assert kwargs["follow_redirects"] is False
+            return original(transport=httpx.MockTransport(handler), **kwargs)
+        monkeypatch.setattr(httpx, "AsyncClient", factory)
+        monkeypatch.setenv("PM_AGENT_HTTPS_PORT", "8443")
+        host = SimpleNamespace(id=1, ip="192.0.2.10", os="Ubuntu", agent_token="per-host-test")
+        conn = connector_for(host, mode="agent")
+        assert await conn.connect()
+        assert (await conn.run(get_template("linux", "list_packages"))).stdout == "packages"
+        assert not (await conn.run(get_template("linux", "apply_updates"))).ok
+        await conn.close()
+        assert not (await conn.run(get_template("linux", "list_packages"))).ok
+        assert len(calls) == 2
+        host.agent_token = ""
+        assert not await conn.connect()
+
+    _run(main())
