@@ -351,3 +351,41 @@ def test_real_evidence_insert_and_concurrent_chain(monkeypatch):
             await engine.dispose()
 
     asyncio.run(exercise())
+
+
+def test_real_feed_sync_is_idempotent_and_rejects_malformed_batch(monkeypatch):
+    from sqlalchemy import func, select
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+    from feed_ingestion import KEVSource, FeedError, sync_source
+    from models.db_models import Vulnerability, ExploitSignal, VulnSource
+
+    async def exercise():
+        dbname = "pm_migrate_feed"
+        await _reset_db(dbname)
+        await _migrate(dbname)
+        engine = create_async_engine(_url_for(dbname))
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        plugin = KEVSource()
+        row = {"cveID": "CVE-2025-12345", "vulnerabilityName": "Fixture", "dateAdded": "2025-01-01"}
+        async def fetch(since=None):
+            return [row]
+        monkeypatch.setattr(plugin, "fetch", fetch)
+        try:
+            for _ in range(2):
+                async with factory.begin() as db:
+                    assert (await sync_source(plugin, db))["ingested"] == 1
+            async with factory() as db:
+                assert await db.scalar(select(func.count(Vulnerability.id))) == 1
+                assert await db.scalar(select(func.count(ExploitSignal.id))) == 1
+                assert await db.scalar(select(func.count(VulnSource.id))) == 1
+            async def invalid(since=None):
+                return [row, {"cveID": "invalid"}]
+            monkeypatch.setattr(plugin, "fetch", invalid)
+            async with factory() as db:
+                with pytest.raises(FeedError):
+                    await sync_source(plugin, db)
+                await db.rollback()
+                assert await db.scalar(select(func.count(Vulnerability.id))) == 1
+        finally:
+            await engine.dispose()
+    asyncio.run(exercise())

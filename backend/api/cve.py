@@ -373,6 +373,43 @@ async def export_cve_report(
     )
 
 
+class IntelligenceSyncRequest(BaseModel):
+    source: str
+    since: Optional[str] = None
+    cve_ids: list[str] = []
+
+
+@router.post("/intel/sync")
+async def sync_vulnerability_intelligence(
+    body: IntelligenceSyncRequest,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(require_role(UserRole.admin)),
+):
+    from feed_ingestion import EPSSSource, FeedError, KEVSource, NVDSource, VulnSourcePlugin, sync_source
+
+    if not _check_rate_limit():
+        raise HTTPException(429, "Feed synchronization rate limit exceeded")
+    try:
+        plugin: VulnSourcePlugin
+        if body.source == "nvd":
+            plugin = NVDSource()
+        elif body.source == "kev":
+            plugin = KEVSource()
+        elif body.source == "epss":
+            plugin = EPSSSource(body.cve_ids)
+        else:
+            raise FeedError("Unsupported intelligence source")
+        result = await sync_source(plugin, db, body.since)
+        await db.commit()
+        return result
+    except FeedError as exc:
+        await db.rollback()
+        raise HTTPException(422, str(exc)) from None
+    except httpx.HTTPError:
+        await db.rollback()
+        raise HTTPException(502, "Vulnerability intelligence feed unavailable") from None
+
+
 @router.get("/{cve_id}")
 async def get_cve(
     cve_id: str,
@@ -789,7 +826,17 @@ async def sync_cves_from_nvd(
 ):
     source_name = (source or "nvd").strip().lower()
     if source_name == "cis":
+        from urllib.parse import urlsplit
         cis_url = (url or "https://www.cisecurity.org/advisories").strip()
+        try:
+            parsed = urlsplit(cis_url)
+            trusted = (parsed.scheme == "https" and parsed.hostname == "www.cisecurity.org"
+                       and parsed.port in (None, 443) and not parsed.username and not parsed.password
+                       and not parsed.query and not parsed.fragment and parsed.path.startswith("/advisories"))
+        except ValueError:
+            trusted = False
+        if not trusted:
+            raise HTTPException(400, "Unapproved CIS advisory URL")
         cis_username = (payload.cis_username if payload else None) or os.environ.get(
             "CIS_USERNAME", ""
         )
@@ -799,7 +846,7 @@ async def sync_cves_from_nvd(
         cis_username = cis_username.strip()
         cis_password = cis_password.strip()
         try:
-            async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
+            async with httpx.AsyncClient(timeout=30, follow_redirects=False, trust_env=False) as client:
                 auth = (
                     httpx.BasicAuth(cis_username, cis_password)
                     if cis_username and cis_password

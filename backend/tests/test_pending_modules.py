@@ -13,12 +13,11 @@ def _run(coro):
     return asyncio.run(coro)
 
 
-def test_feed_sync_idempotent():
-    from unittest.mock import patch
-    with patch.object(NVDSource, "fetch", return_value=[]):
-        r = _run(sync_source(NVDSource(), None))
-    assert r["ingested"] == 0
-    assert r["idempotent"] is True
+def test_feed_sync_requires_database():
+    import pytest
+    from feed_ingestion import FeedError
+    with pytest.raises(FeedError, match="Database session required"):
+        _run(sync_source(NVDSource(), None))
 
 
 def test_scan_scope_refusal():
