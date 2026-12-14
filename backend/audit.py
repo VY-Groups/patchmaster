@@ -29,12 +29,13 @@ audit_logger.setLevel(AUDIT_LOG_LEVEL)
 
 # Add file handler if not already present
 if not audit_logger.handlers:
+    formatter = logging.Formatter(
+        "%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+        datefmt="%Y-%m-%dT%H:%M:%SZ",
+    )
+    handler: logging.Handler
     try:
         handler = logging.FileHandler(AUDIT_LOG_FILE)
-        formatter = logging.Formatter(
-            "%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-            datefmt="%Y-%m-%dT%H:%M:%SZ",
-        )
         handler.setFormatter(formatter)
         audit_logger.addHandler(handler)
     except (OSError, IOError):
