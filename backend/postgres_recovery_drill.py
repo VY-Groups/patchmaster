@@ -43,6 +43,11 @@ def canonical(body):
 
 
 def verify_permit(envelope, identity, public_key, now):
+    return verify_recovery_permit(envelope, identity, public_key, now,
+                                  image_pattern=IMAGE, canonicalize=canonical)
+
+
+def verify_recovery_permit(envelope, identity, public_key, now, *, image_pattern, canonicalize):
     if not isinstance(envelope, dict) or set(envelope) != {"body", "signature"}:
         raise ValueError("Signed recovery permit required")
     try:
@@ -64,14 +69,14 @@ def verify_permit(envelope, identity, public_key, now):
                 or not isinstance(body["artifact_sha256"], str)
                 or not HASH.fullmatch(body["artifact_sha256"])
                 or type(body["artifact_size"]) is not int or not 0 < body["artifact_size"] <= MAX_ARCHIVE
-                or not isinstance(body["image"], str) or not IMAGE.fullmatch(body["image"])
+                or not isinstance(body["image"], str) or not image_pattern.fullmatch(body["image"])
                 or type(body["expected_tables"]) is not int or not 1 <= body["expected_tables"] <= 100000
                 or type(body["issued_at"]) is not int or type(body["expires_at"]) is not int
                 or not body["issued_at"] <= now < body["expires_at"]
                 or not 0 < body["expires_at"] - body["issued_at"] <= 3600):
             raise ValueError("Recovery permit scope mismatch")
         Ed25519PublicKey.from_public_bytes(base64.b64decode(public_key, validate=True)).verify(
-            base64.b64decode(envelope["signature"], validate=True), canonical(body))
+            base64.b64decode(envelope["signature"], validate=True), canonicalize(body))
         return body
     except (TypeError, KeyError, InvalidSignature, OverflowError):
         raise ValueError("Independent recovery authorization invalid") from None
@@ -114,10 +119,21 @@ def _run_container(body, stream):
 
 
 def run_drill(envelope, artifact, evidence_directory, *, identity, public_key, now=None, runner=None):
+    return run_verified_drill(
+        envelope, artifact, evidence_directory, identity=identity, public_key=public_key,
+        now=now, runner=runner or _run_container, verifier=verify_permit,
+        canonicalize=canonical, required_prefix=b"PGDMP",
+        observations={"transactional_restore_observed": True},
+    )
+
+
+def run_verified_drill(envelope, artifact, evidence_directory, *, identity, public_key,
+                       now, runner, verifier, canonicalize, required_prefix, observations):
+    """Internal shared durable staging and admission; no remote caller defines runners."""
     if os.name != "posix":
         raise ValueError("Dedicated POSIX recovery worker required")
     clock = int(time.time()) if now is None else now
-    body = verify_permit(envelope, identity, public_key, clock)
+    body = verifier(envelope, identity, public_key, clock)
     directory = os.path.realpath(evidence_directory)
     info = os.stat(directory)
     if (directory != os.path.abspath(evidence_directory) or not stat.S_ISDIR(info.st_mode)
@@ -143,27 +159,27 @@ def run_drill(envelope, artifact, evidence_directory, *, identity, public_key, n
         if size != body["artifact_size"] or digest.hexdigest() != body["artifact_sha256"]:
             raise ValueError("Archive integrity mismatch")
         staged.seek(0)
-        if staged.read(5) != b"PGDMP":
-            raise ValueError("PostgreSQL custom-format archive required")
+        if required_prefix is not None and staged.read(len(required_prefix)) != required_prefix:
+            raise ValueError("Required backup archive format missing")
         staged.seek(0)
         if now is None:
-            verify_permit(envelope, identity, public_key, int(time.time()))
+            verifier(envelope, identity, public_key, int(time.time()))
         path = os.path.join(directory, body["execution_id"] + ".admission")
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as record:
-            json.dump({"permit_sha256": hashlib.sha256(canonical(body)).hexdigest(),
+            json.dump({"permit_sha256": hashlib.sha256(canonicalize(body)).hexdigest(),
                        "started_at": clock}, record)
             record.flush()
             os.fsync(record.fileno())
         dfd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
         try:
             os.fsync(dfd)
-            observed = (runner or _run_container)(body, staged)
+            observed = runner(body, staged)
             if type(observed) is not int or observed != body["expected_tables"]:
                 raise ValueError("Recovered table count mismatch")
             report = {"execution_id": body["execution_id"], "target_agent_id": identity,
                       "artifact_sha256": body["artifact_sha256"], "image": body["image"],
-                      "observed_tables": observed, "transactional_restore_observed": True,
+                      "observed_tables": observed, **observations,
                       "independent_acceptance": False, "completed_at": int(time.time())}
             fd = os.open(os.path.join(directory, body["execution_id"] + ".report.json"),
                          os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)

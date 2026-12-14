@@ -283,3 +283,22 @@ pg_restore exercise, plus rejection of a malformed archive. A missing
 image fails the mandatory CI configuration instead of skipping the test.
 This gate does not test production database restoration or application
 health, and remains unverified until its exact-head run completes.
+
+
+## MySQL/MariaDB isolated logical recovery
+
+scripts/run_mysql_recovery_drill.py requires the separate
+PM_MYSQL_DRILL_PUBLIC_KEY and signed permit domain
+PatchMaster/isolated-mysql-family-drill/v1 followed by NUL and canonical JSON.
+The permit pins mysql@sha256:... or mariadb@sha256:..., artifact bytes,
+different source/target identities, execution ID and expected table count.
+The worker imports into a disposable socket-only container, with no network,
+host mounts, published ports, root OS user or global restore-account
+privileges. Batch import disables local infile and does not force through
+SQL errors. Durable evidence is published only after the expected table
+count matches. Since DDL may commit implicitly, the report explicitly
+does not claim transaction-wide rollback or independent acceptance.
+CI adds MySQL 8.4 and MariaDB 10.11 live SQL import and failure-after-DDL
+checks. Application integrity and real infrastructure acceptance remain
+separate gates. The malformed duplicate CI job tail in the previous
+commit is corrected without removing any previous gates.
