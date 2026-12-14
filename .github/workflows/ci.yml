@@ -103,6 +103,171 @@ jobs:
       # Floor=41 clears both with margin; raise to the next whole percent once
       # more tests land (never below a value both platforms already pass).
       # Report uploads as an artifact either way.
+      - name: Resolve disposable PostgreSQL image for mandatory recovery drill
+        run: |
+          digest="$(docker image inspect postgres:15-alpine --format '{{index .RepoDigests 0}}')"
+          digest="${digest##*@}"
+          if ! printf '%s' "$digest" | grep -Eq '^sha256:[0-9a-f]{64}
+        env:
+          PM_TEST_MIGRATION_DB_URL: postgresql+asyncpg://patchmaster:patchmaster@localhost:5432/patchmaster
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coverage-report
+          path: backend/coverage.xml
+          retention-days: 14
+
+  security-scan:
+    name: Security scan (bandit + pip-audit + gitleaks)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install bandit==1.9.4 pip-audit==2.10.1
+      # -lll = high severity only; medium/low findings are tracked separately.
+      - run: bandit -r backend agent -x 'backend/tests' -lll -q
+      - name: Dependency security audit (bounded retry)
+        if: success() || failure()
+        run: |
+          for attempt in 1 2 3; do
+            if pip-audit --strict -r backend/requirements.txt; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ]; then sleep "$((attempt * 5))"; fi
+          done
+          echo "Dependency audit failed after three attempts" >&2
+          exit 1
+      - name: gitleaks (secret scanning, S0-1)
+        if: success() || failure()
+        run: |
+          curl --retry 3 --retry-all-errors --connect-timeout 15 --max-time 120 -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz" -o /tmp/gitleaks.tgz
+          tar -xzf /tmp/gitleaks.tgz -C /tmp gitleaks
+          # Report only rule and source location, never Match, Secret or commit metadata.
+          report="$(mktemp)"
+          trap 'rm -f "$report"' EXIT
+          chmod 600 "$report"
+          result=0
+          /tmp/gitleaks dir . --config .gitleaks.toml --no-banner --redact=100 --report-format json --report-path "$report" || result=$?
+          python scripts/report_secret_findings.py "$report" "$result"
+          exit "$result"
+
+  package-build:
+    name: Product package build (S0-7)
+    runs-on: ubuntu-latest
+    # Verified locally 2026-10-25 in a clean node:22 container: npm ci,
+    # packaging/build-package.sh -> exit 0, tarball + sha256 + manifest.
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+        working-directory: frontend
+      - run: bash packaging/build-package.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: patchmaster-package
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+          retention-days: 14
+
+  frontend-build:
+    name: Frontend build (vite)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm run build
+
+  e2e:
+    name: E2E (Playwright)
+    runs-on: ubuntu-latest
+    needs: [lint, backend-tests, security-scan, frontend-build]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+        working-directory: frontend
+      - name: Install Chromium
+        working-directory: frontend
+        run: npx playwright install --with-deps chromium
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Generate isolated CI deployment credentials and test authority
+        run: |
+          python -m pip install cryptography
+          python scripts/prepare_ci_e2e.py "$RUNNER_TEMP/pm-e2e.env" "$RUNNER_TEMP/pm-e2e.license"
+      - name: Start disposable stack
+        run: docker compose --env-file "$RUNNER_TEMP/pm-e2e.env" -p pm-ci-e2e up -d --build db backend frontend
+      - name: Install disposable signed license and verify readiness
+        run: |
+          docker compose --env-file "$RUNNER_TEMP/pm-e2e.env" -p pm-ci-e2e exec -T backend sh -c 'umask 077; mkdir -p /opt/patchmaster && cat > /opt/patchmaster/license.key' < "$RUNNER_TEMP/pm-e2e.license"
+          docker compose --env-file "$RUNNER_TEMP/pm-e2e.env" -p pm-ci-e2e exec -T backend python -c 'from license import get_license_info; d=get_license_info(force_refresh=True); assert d["valid"] and d["activated"] and not d["expired"], "Disposable PM2 license rejected by shipping verifier"'
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:3000/api/health >/dev/null 2>&1 &&
+              curl -fsS http://127.0.0.1:3000/api/license/status | python -c 'import json,sys; d=json.load(sys.stdin); assert d["valid"] and d["activated"] and not d["expired"]'; then
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "Disposable licensed stack did not become healthy" >&2
+          exit 1
+      - name: Build preview for stubbed browser tests
+        working-directory: frontend
+        run: npm run build
+      - name: Run mandatory Playwright suite
+        working-directory: frontend
+        env:
+          PLAYWRIGHT_REQUIRE_REAL: "1"
+        run: |
+          set -a
+          . "$RUNNER_TEMP/pm-e2e.env"
+          set +a
+          npx playwright test --forbid-only
+      - name: Stack status on failure
+        if: failure()
+        run: |
+          if [ -f "$RUNNER_TEMP/pm-e2e.env" ]; then
+            docker compose --env-file "$RUNNER_TEMP/pm-e2e.env" -p pm-ci-e2e ps
+          fi
+      - name: Upload Playwright report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: reports/playwright/
+          retention-days: 14
+      - name: Tear down
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/pm-e2e.env" ]; then
+            docker compose --env-file "$RUNNER_TEMP/pm-e2e.env" -p pm-ci-e2e down -v --remove-orphans
+          fi
+          rm -f "$RUNNER_TEMP/pm-e2e.env" "$RUNNER_TEMP/pm-e2e.license"
+; then
+            echo "Pinned local PostgreSQL image digest unavailable" >&2
+            exit 1
+          fi
+          echo "PM_TEST_POSTGRES_DRILL_IMAGE=postgres@$digest" >> "$GITHUB_ENV"
+          echo "PM_REQUIRE_POSTGRES_DRILL=1" >> "$GITHUB_ENV"
       - run: pytest -q --cov=. --cov-report=xml --cov-fail-under=41
         working-directory: backend
         env:

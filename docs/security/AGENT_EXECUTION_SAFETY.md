@@ -275,3 +275,11 @@ execution, VM restore, full-system restore and integrated controller
 drill dispatch remain pending. Mock VM backup success is now refused.
 Automatic pre-backup deletion is removed; retention must be separately
 verified before implementation.
+
+
+Hosted Linux CI now resolves the digest of its already provisioned
+disposable PostgreSQL image and requires a real pg_dump -> isolated
+pg_restore exercise, plus rejection of a malformed archive. A missing
+image fails the mandatory CI configuration instead of skipping the test.
+This gate does not test production database restoration or application
+health, and remains unverified until its exact-head run completes.

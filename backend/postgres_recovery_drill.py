@@ -32,7 +32,7 @@ cat > /tmp/drill/backup.dump
 initdb -D /tmp/drill/data -U postgres -A trust --no-locale >/dev/null
 pg_ctl -D /tmp/drill/data -o "-c listen_addresses='' -c unix_socket_directories=/tmp/drill/socket" -w start >/dev/null
 trap 'pg_ctl -D /tmp/drill/data -m fast -w stop >/dev/null 2>&1 || true' EXIT
-createdb drill
+createdb --maintenance-db=postgres drill
 pg_restore --single-transaction --exit-on-error --no-owner --no-privileges --dbname=drill /tmp/drill/backup.dump >/dev/null
 psql -X -v ON_ERROR_STOP=1 -Atc "SELECT count(*) FROM information_schema.tables WHERE table_schema NOT IN ('pg_catalog','information_schema') AND table_type='BASE TABLE'"
 """

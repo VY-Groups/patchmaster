@@ -63,3 +63,57 @@ def test_tampered_archive_and_same_host_refused_before_runner(permit):
     with pytest.raises(ValueError):
         drill.run_drill(sign(body), str(artifact), str(directory), **args)
     runner.assert_not_called()
+
+
+def test_real_isolated_postgres_archive_restore(permit, tmp_path):
+    """Mandatory in hosted Linux CI; no production database is touched."""
+    import subprocess
+    import uuid
+
+    image = os.environ.get("PM_TEST_POSTGRES_DRILL_IMAGE")
+    if not image:
+        if os.environ.get("PM_REQUIRE_POSTGRES_DRILL") == "1":
+            pytest.fail("Mandatory local PostgreSQL drill image unavailable")
+        pytest.skip("Dedicated disposable container image required")
+    body, sign, public, artifact, directory = permit
+    fixture_script = """set -eu
+umask 077
+export PGHOST=/tmp/drill/socket PGUSER=postgres PGDATABASE=drill
+mkdir -p /tmp/drill/socket
+initdb -D /tmp/drill/data -U postgres -A trust --no-locale >/dev/null
+pg_ctl -D /tmp/drill/data -o "-c listen_addresses='' -c unix_socket_directories=/tmp/drill/socket" -w start >/dev/null
+trap 'pg_ctl -D /tmp/drill/data -m fast -w stop >/dev/null 2>&1 || true' EXIT
+createdb --maintenance-db=postgres drill
+psql -X -v ON_ERROR_STOP=1 -c 'CREATE TABLE fixture (id integer PRIMARY KEY); INSERT INTO fixture VALUES (1), (2);' >/dev/null
+pg_dump --format=c drill
+"""
+    name = "pm-drill-" + uuid.uuid4().hex
+    cmd = drill.container_command(image, name)
+    cmd[-1] = fixture_script
+    client = tmp_path / "client"
+    client.mkdir()
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(client), "DOCKER_CONFIG": str(client)}
+    try:
+        result = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, timeout=180, check=True, env=env)
+    finally:
+        subprocess.run(drill.DOCKER + ["rm", "-f", name], stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=30, check=False, env=env)
+    assert result.stdout.startswith(b"PGDMP")
+    artifact.write_bytes(result.stdout)
+    body = {**body, "image": image, "artifact_size": len(result.stdout),
+            "artifact_sha256": hashlib.sha256(result.stdout).hexdigest(), "expected_tables": 1}
+    report = drill.run_drill(sign(body), str(artifact), str(directory),
+                            identity="isolated-target", public_key=public, now=150)
+    assert report["transactional_restore_observed"] is True
+    assert report["observed_tables"] == 1
+    assert report["independent_acceptance"] is False
+    # A corrupt archive with a valid permit still cannot become successful.
+    invalid = b"PGDMPinvalid"
+    artifact.write_bytes(invalid)
+    corrupt = {**body, "execution_id": "c" * 32, "artifact_size": len(invalid),
+               "artifact_sha256": hashlib.sha256(invalid).hexdigest()}
+    with pytest.raises(ValueError, match="restore failed"):
+        drill.run_drill(sign(corrupt), str(artifact), str(directory),
+                        identity="isolated-target", public_key=public, now=150)
+    assert not (directory / ("c" * 32 + ".report.json")).exists()
