@@ -895,6 +895,36 @@ async def proxy_reconcile_execution(
 
 
 # --- Offline ---
+@router.post("/{host_ip}/offline/distribute/{name}")
+async def proxy_distribute_artifact(
+    host_ip: str,
+    name: str,
+    body: dict,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(require_role(UserRole.admin)),
+):
+    from artifact_distribution import send_approved_artifact
+    from execution_authority import authorized_offline_request
+    from api.jobs_v2 import _ensure_patch_license_for_host
+
+    if not _is_valid_ip(host_ip):
+        raise HTTPException(400, "Invalid agent address")
+    hosts = (await db.execute(select(Host).where(Host.ip == host_ip))).scalars().all()
+    if len(hosts) != 1:
+        raise HTTPException(409, "Unique registered agent identity required")
+    host = hosts[0]
+    _ensure_patch_license_for_host(host)
+    try:
+        payload, install_url, tls, headers = authorized_offline_request(
+            host, body, requester_id=user.id)
+        return await send_approved_artifact(
+            LOCAL_REPO_DIR, name, payload, install_url, tls, headers)
+    except (ValueError, OSError):
+        raise HTTPException(409, "Signed artifact unavailable or transfer refused") from None
+    except httpx.HTTPError:
+        raise HTTPException(502, "Artifact transfer outcome uncertain; verify before installation") from None
+
+
 @router.get("/{host_ip}/offline/list")
 async def proxy_offline_list(
     host_ip: str,

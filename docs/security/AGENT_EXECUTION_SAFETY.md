@@ -174,3 +174,19 @@ outside their active validity window. Output contains public SHA-256
 fingerprints and times only. Compare them with the independently
 approved deployment record. This validates staged configuration, not
 a running service's identity or installed trust state.
+
+
+## Independently authorized artifact distribution
+
+The controller administrator can POST the existing independently signed
+offline_install manifest to /api/agent/{host_ip}/offline/distribute/{name}.
+Only a named, approved file in the controller's local repository is
+streamed to the configured HTTPS agent. The endpoint independently
+verifies the grant and exact bytes, rechecks authorization at publication,
+and atomically publishes without replacing different existing bytes.
+Transfer is limited to 512 MiB per artifact and a 6000-character manifest
+header; larger artifacts require a separate transfer protocol. Distribution
+does not consume the execution grant or start installation. Execution
+still verifies staged bytes and durably consumes the grant. Real HTTPS,
+Windows filesystem publication and complete fleet distribution acceptance
+remain required.

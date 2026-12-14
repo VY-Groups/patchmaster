@@ -12,6 +12,7 @@ HASH = re.compile(r"[0-9a-f]{64}")
 ID = re.compile(r"[0-9a-f]{32}")
 EXTENSIONS = (".deb", ".rpm", ".msi", ".exe")
 MAX_BYTES = 20 * 1024**3
+MAX_TRANSFER_BYTES = 512 * 1024**2
 
 
 def validate_payload(payload):
@@ -37,6 +38,64 @@ def validate_payload(payload):
         total += item["size"]
     if total > MAX_BYTES:
         raise ValueError("Artifact set too large")
+
+
+def distribute_artifact(payload, name, stream, *, grant_valid):
+    """Publish one exact signed file without replacing existing bytes."""
+    validate_payload(payload)
+    item = next((entry for entry in payload["artifacts"] if entry["name"] == name), None)
+    if item is None or item["size"] > MAX_TRANSFER_BYTES:
+        raise ValueError("Artifact not authorized for bounded transfer")
+    root = os.path.realpath(_hub.OFFLINE_DIR)
+    if os.path.islink(_hub.OFFLINE_DIR) or not os.path.isdir(root):
+        raise ValueError("Protected offline repository unavailable")
+    target = os.path.join(root, name)
+    with tempfile.TemporaryDirectory(prefix=".signed-transfer-", dir=root) as stage:
+        staged = os.path.join(stage, "artifact")
+        size = 0
+        digest = hashlib.sha256()
+        with open(staged, "xb") as handle:
+            while True:
+                chunk = stream.read(min(1024 * 1024, item["size"] - size + 1))
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size > item["size"]:
+                    raise ValueError("Artifact size mismatch")
+                digest.update(chunk)
+                handle.write(chunk)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if size != item["size"] or digest.hexdigest() != item["sha256"] or not grant_valid():
+            raise ValueError("Artifact authorization or digest mismatch")
+        try:
+            # Atomic no-overwrite publication on the same protected volume.
+            os.link(staged, target)
+            if os.name != "nt":
+                fd = os.open(root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+        except FileExistsError:
+            # No replacement, including when a caller repeats the upload.
+            if os.path.islink(target) or not stat.S_ISREG(os.lstat(target).st_mode):
+                raise ValueError("Artifact destination conflict") from None
+            observed = hashlib.sha256()
+            count = 0
+            fd = os.open(target, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            with os.fdopen(fd, "rb") as existing:
+                while True:
+                    chunk = existing.read(min(1024 * 1024, item["size"] - count + 1))
+                    if not chunk:
+                        break
+                    count += len(chunk)
+                    if count > item["size"]:
+                        raise ValueError("Artifact destination conflict")
+                    observed.update(chunk)
+            if count != item["size"] or observed.hexdigest() != item["sha256"]:
+                raise ValueError("Artifact destination conflict")
+        return {"name": name, "size": size, "sha256": digest.hexdigest(), "verified": True}
 
 
 def run_verified_artifacts(payload, install):

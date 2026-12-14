@@ -40,6 +40,7 @@ ROUTES = [
     ("/job/reset", ["POST"]),
     ("/job/status", ["GET"]),
     ("/offline/clear", ["POST"]),
+    ("/offline/distribute/<name>", ["POST"]),
     ("/offline/install", ["POST"]),
     ("/offline/list", ["GET"]),
     ("/offline/upload", ["POST"]),
