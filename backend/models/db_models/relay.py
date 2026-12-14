@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import Column, DateTime, ForeignKey, Integer, String, JSON, Index, Boolean
+from sqlalchemy import Column, DateTime, ForeignKey, Integer, String, JSON, Index, Boolean, LargeBinary
 from sqlalchemy.orm import relationship
 
 from database import Base
@@ -40,3 +40,16 @@ class Relay(Base):
     status = Column(String(20), default="registered")
     enrolled_at = Column(DateTime, default=_utcnow)
     last_seen = Column(DateTime, nullable=True)
+    tenant_id = Column(Integer, nullable=True)
+    token_digest = Column(String(64), nullable=True)
+    token_expires_at = Column(DateTime, nullable=True)
+
+
+class RelayArtifact(Base):
+    """Immutable controller-staged artifact scoped to a single relay."""
+    __tablename__ = "relay_artifacts"
+    relay_id = Column(Integer, ForeignKey("relays.id", ondelete="CASCADE"), primary_key=True)
+    checksum = Column(String(64), primary_key=True)
+    payload = Column(LargeBinary, nullable=False)
+    size_bytes = Column(Integer, nullable=False)
+    created_at = Column(DateTime, default=_utcnow, nullable=False)
