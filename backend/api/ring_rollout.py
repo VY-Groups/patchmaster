@@ -17,6 +17,7 @@ from sqlalchemy import desc, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from rollout_dispatch import stage_dispatch
+from api.jobs_v2 import _ensure_patch_license_for_host
 from auth import require_role
 from database import async_session, get_db
 from evidence import create_bundle
@@ -152,6 +153,57 @@ def _policy_digest(policy) -> str:
             "guardrails": policy.guardrails, "config": policy.rollout_config}
     return hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":"),
                                      allow_nan=False).encode()).hexdigest()
+
+
+def _approval_scope(run, ring_index: int, hosts: list) -> dict:
+    """Bind an approval to the precise operation and host identities."""
+    payload = run.request_payload or {}
+    return {
+        "run_id": run.id,
+        "policy_id": run.policy_id,
+        "ring_index": ring_index,
+        "policy_digest": payload.get("policy_digest"),
+        "action": run.action.value,
+        "packages": list(payload.get("packages") or []),
+        "hold_packages": list(payload.get("hold_packages") or []),
+        "dry_run": bool(run.dry_run),
+        "hosts": sorted([
+            {"id": h.id, "ip": h.ip, "tenant_id": h.tenant_id,
+             "agent_id": h.agent_id, "os": h.os, "management_mode": h.management_mode}
+            for h in hosts
+        ], key=lambda item: item["id"]),
+    }
+
+
+def _scope_digest(scope: dict) -> str:
+    return hashlib.sha256(json.dumps(scope, sort_keys=True, separators=(",", ":"),
+                                     allow_nan=False).encode()).hexdigest()
+
+
+def _scope_matches(run, ring_index: int, hosts: list, approved: Any) -> bool:
+    return (isinstance(approved, dict)
+            and bool(hosts)
+            and approved.get("digest") == _scope_digest(_approval_scope(run, ring_index, hosts)))
+
+
+async def _lock_execution_hosts(session, selected: list) -> list:
+    """Serialize this path with other job creators locking Host rows."""
+    ids = sorted(h.id for h in selected)
+    if not ids or len(set(ids)) != len(ids):
+        raise ValueError("invalid host set")
+    rows = (await session.execute(select(Host).where(Host.id.in_(ids))
+            .order_by(Host.id).with_for_update().execution_options(populate_existing=True))).scalars().all()
+    if [row.id for row in rows] != ids or any(not row.is_online for row in rows):
+        raise ValueError("approved hosts unavailable")
+    busy = (await session.execute(select(PatchJob.host_id).where(
+        PatchJob.host_id.in_(ids),
+        PatchJob.status.in_([JobStatus.pending, JobStatus.scheduled, JobStatus.running])
+    ).limit(1))).first()
+    if busy is not None:
+        raise ValueError("approved host already has active patch work")
+    for host in rows:
+        _ensure_patch_license_for_host(host)
+    return list(rows)
 
 
 def _selector_ids(values):
@@ -328,7 +380,7 @@ async def _rollback_threshold_violation(session: AsyncSession, previous_ring: di
     }
 
 
-async def _resolve_ring_hosts(session: AsyncSession, policy: RingRolloutPolicy, ring: dict[str, Any]) -> list[Host]:
+async def _resolve_ring_hosts(session: AsyncSession, policy: RingRolloutPolicy, ring: dict[str, Any], allow_tenant_hosts: bool = False) -> list[Host]:
     selector = ring.get("selector", {}) if isinstance(ring, dict) else None
     if not isinstance(selector, dict) or set(selector) - {"group_ids", "host_ids"}:
         raise ValueError("invalid rollout selector")
@@ -338,6 +390,8 @@ async def _resolve_ring_hosts(session: AsyncSession, policy: RingRolloutPolicy, 
         raise ValueError("empty explicit rollout selector")
 
     stmt = select(Host).where(Host.is_online == True)
+    if not allow_tenant_hosts:
+        stmt = stmt.where(Host.tenant_id.is_(None))
     family = str(policy.target_os_family or "").strip().lower()
     if host_ids:
         stmt = stmt.where(Host.id.in_(host_ids))
@@ -415,12 +469,28 @@ async def _execute_rollout_run(run_id: int) -> dict[str, Any]:
                 gate_decisions = list(current_summary.get("gate_decisions") or [])
                 approved_rings = list(current_summary.get("approved_rings") or [])
 
+                # Without user tenant memberships, operators may only target
+                # unassigned hosts. Admin scope is recorded at launch.
+                allow_tenant_hosts = (run.request_payload or {}).get("requester_role") == UserRole.admin.value
                 if require_approval and (per_ring or idx == 0) and idx not in approved_rings:
+                    candidates = await _resolve_ring_hosts(session, policy, ring or {}, allow_tenant_hosts)
+                    eligible = [h for h in candidates if _health_gate_for_host(h, guardrails)[0]]
+                    eligible, _ = await _maintenance_gate_for_hosts(session, eligible, guardrails)
+                    proposed = eligible[:math.ceil(len(eligible) * batch_percent / 100)]
+                    if not run.dry_run and not proposed:
+                        run.status = RingRolloutStatus.held
+                        run.completed_at = _utcnow()
+                        run.summary = {**current_summary, "error": "no_eligible_hosts"}
+                        await session.commit()
+                        return {"status": "hold", "run_id": run_id, "error": "no_eligible_hosts"}
+                    scope = _approval_scope(run, idx, proposed)
                     run.status = RingRolloutStatus.pending
                     current_summary["awaiting_approval"] = {
                         "ring_index": idx,
                         "ring_name": ring_name,
                         "required": True,
+                        "scope": scope,
+                        "scope_digest": _scope_digest(scope),
                     }
                     gate_decisions.append(
                         {
@@ -469,7 +539,7 @@ async def _execute_rollout_run(run_id: int) -> dict[str, Any]:
                         }
                     )
 
-                base_hosts = await _resolve_ring_hosts(session, policy, ring or {})
+                base_hosts = await _resolve_ring_hosts(session, policy, ring or {}, allow_tenant_hosts)
 
                 # S1-1/S1-2: configured gates (pre-phase) for this ring.
                 gate_results_list = list(current_summary.get("gate_results") or [])
@@ -569,7 +639,31 @@ async def _execute_rollout_run(run_id: int) -> dict[str, Any]:
                         run.summary = {**current_summary, "error": "no_eligible_hosts"}
                         await session.commit()
                         return {"status": "hold", "run_id": run_id, "error": "no_eligible_hosts"}
+                    approved = (current_summary.get("approved_scopes") or {}).get(str(idx))
+                    if not _scope_matches(run, idx, selected_hosts, approved):
+                        run.status = RingRolloutStatus.held
+                        run.completed_at = _utcnow()
+                        run.summary = {**current_summary, "error": "approved_scope_changed"}
+                        await session.commit()
+                        return {"status": "hold", "run_id": run_id, "error": "approved_scope_changed"}
                     completion_timeout = _job_completion_timeout(rollout_config)
+                    # Recheck the policy after the pre-gates and lock all
+                    # target rows before admitting jobs. Do not replay on a
+                    # changed selection or an overlapping operation.
+                    latest_policy = await session.get(RingRolloutPolicy, run.policy_id,
+                                                      with_for_update=True, populate_existing=True)
+                    if not latest_policy or not latest_policy.is_enabled or (
+                        (run.request_payload or {}).get("policy_digest") != _policy_digest(latest_policy)
+                    ):
+                        raise ValueError("policy changed before dispatch")
+                    selected_hosts = await _lock_execution_hosts(session, selected_hosts)
+                    if not _scope_matches(run, idx, selected_hosts, approved):
+                        raise ValueError("approved host identity changed")
+                    if any(not _health_gate_for_host(host, guardrails)[0] for host in selected_hosts):
+                        raise ValueError("approved host health changed")
+                    still_eligible, _ = await _maintenance_gate_for_hosts(session, selected_hosts, guardrails)
+                    if len(still_eligible) != len(selected_hosts):
+                        raise ValueError("approved maintenance window closed")
                     for host in selected_hosts:
                         job = PatchJob(
                             host_id=host.id,
@@ -693,14 +787,23 @@ async def _execute_rollout_run(run_id: int) -> dict[str, Any]:
             run.summary = final_summary
             await session.commit()
             return {"status": "success", "run_id": run_id, "jobs_created": total_jobs}
-        except Exception as exc:
-            run.status = RingRolloutStatus.failed
-            run.completed_at = _utcnow()
-            failed_summary = dict(run.summary or {})
-            failed_summary["error"] = str(exc)
-            run.summary = failed_summary
-            await session.commit()
-            return {"status": "failed", "run_id": run_id, "error": str(exc)}
+        except Exception:
+            # A failed flush/validation may leave a partial batch or a
+            # failed transaction. Discard uncommitted work before recording.
+            await session.rollback()
+            failed_run = await session.get(RingRolloutRun, run_id, with_for_update=True)
+            if failed_run is not None:
+                failed_summary = dict(failed_run.summary or {})
+                failed_summary["error"] = "rollout_execution_failed"
+                if failed_summary.get("inflight_ring"):
+                    failed_summary["dispatch_reconciliation_required"] = True
+                    failed_run.status = RingRolloutStatus.held
+                else:
+                    failed_run.status = RingRolloutStatus.failed
+                failed_run.completed_at = _utcnow()
+                failed_run.summary = failed_summary
+                await session.commit()
+            return {"status": "failed", "run_id": run_id, "error": "rollout_execution_failed"}
 
 
 @router.get("/policies", response_model=list[RingRolloutPolicyOut])
@@ -874,6 +977,7 @@ async def launch_rollout(
             "packages": list(body.packages or []),
             "hold_packages": list(body.hold_packages or []),
             "policy_digest": _policy_digest(policy),
+            "requester_role": current_user.role.value,
         },
         summary={},
     )
@@ -919,6 +1023,21 @@ async def approve_rollout_checkpoint(
             (run.request_payload or {}).get("policy_digest") != _policy_digest(policy)):
         raise HTTPException(status_code=409, detail="Rollout policy changed; launch a new run")
     ring_index = int(awaiting.get("ring_index", 0))
+    scope = awaiting.get("scope")
+    if not isinstance(scope, dict) or _scope_digest(scope) != awaiting.get("scope_digest"):
+        raise HTTPException(409, "Approval scope is missing or invalid; start a new run")
+    if (scope.get("run_id") != run.id or scope.get("ring_index") != ring_index
+            or scope.get("policy_digest") != (run.request_payload or {}).get("policy_digest")
+            or scope.get("action") != run.action.value
+            or scope.get("packages") != list((run.request_payload or {}).get("packages") or [])
+            or scope.get("hold_packages") != list((run.request_payload or {}).get("hold_packages") or [])
+            or scope.get("dry_run") != bool(run.dry_run)
+            or (not run.dry_run and not scope.get("hosts"))):
+        raise HTTPException(409, "Approval scope changed; start a new run")
+    approved_scopes = dict(summary.get("approved_scopes") or {})
+    approved_scopes[str(ring_index)] = {"digest": awaiting["scope_digest"],
+                                       "scope": scope, "approved_by": current_user.username}
+    summary["approved_scopes"] = approved_scopes
     approved_rings = list(summary.get("approved_rings") or [])
     if ring_index not in approved_rings:
         approved_rings.append(ring_index)
@@ -928,6 +1047,7 @@ async def approve_rollout_checkpoint(
         {
             "ring_index": ring_index,
             "decision": "approved",
+            "scope_digest": awaiting["scope_digest"],
             "by": getattr(current_user, "username", "system"),
             "note": body.note.strip(),
             "at": _utcnow().isoformat() + "Z",
@@ -944,14 +1064,15 @@ async def approve_rollout_checkpoint(
         action="ring_rollout.run_approved",
         target_type="ring_rollout_run",
         target_id=str(run.id),
-        details={"ring_index": ring_index, "note": body.note.strip()},
+        details={"ring_index": ring_index, "note": body.note.strip(), "scope_digest": awaiting["scope_digest"]},
     )
     # Evidence must persist before any approved work is enqueued.
     await create_bundle(
         db, job_id=str(run.id),
         items=[{"step": "approval", "kind": "approval_granted",
                 "payload": {"ring_index": ring_index, "by": current_user.username,
-                            "note": body.note.strip(), "policy_digest": (run.request_payload or {}).get("policy_digest")}}],
+                            "note": body.note.strip(), "policy_digest": (run.request_payload or {}).get("policy_digest"),
+                            "scope_digest": awaiting["scope_digest"], "scope": scope}}],
     )
     queue_job = stage_dispatch(run, current_user.username, "approval_resume")
     await db.commit()

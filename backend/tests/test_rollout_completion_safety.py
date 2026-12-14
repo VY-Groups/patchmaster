@@ -80,3 +80,69 @@ def test_invalid_health_threshold_blocks_host():
     host = SimpleNamespace(is_online=True, compliance_score=100, cve_count=0)
     assert not rr._health_gate_for_host(host, {"health": {"min_compliance_score": "NaN"}})[0]
     assert not rr._health_gate_for_host(host, {"health": {"max_cve_count": "invalid"}})[0]
+
+
+def _scope_fixture():
+    from models.db_models import PatchAction
+    run = SimpleNamespace(id=5, policy_id=1, action=PatchAction.install, dry_run=False,
+                          request_payload={"policy_digest": "policy-fixture", "packages": ["package-a"],
+                                           "hold_packages": []})
+    host = SimpleNamespace(id=7, ip="192.0.2.7", tenant_id=None,
+                           agent_id="fixture-agent", os="Ubuntu", management_mode="agent")
+    return run, host
+
+
+def test_approval_scope_binds_host_identity_and_operation():
+    run, host = _scope_fixture()
+    scope = rr._approval_scope(run, 0, [host])
+    approval = {"scope": scope, "digest": rr._scope_digest(scope)}
+    assert rr._scope_matches(run, 0, [host], approval)
+    assert not rr._scope_matches(run, 1, [host], approval)
+    assert not rr._scope_matches(run, 0, [], approval)
+    assert not rr._scope_matches(run, 0, [host], None)
+    for field, value in (("ip", "192.0.2.8"), ("tenant_id", 8),
+                         ("agent_id", "replacement"), ("management_mode", "agentless")):
+        original = getattr(host, field)
+        setattr(host, field, value)
+        assert not rr._scope_matches(run, 0, [host], approval)
+        setattr(host, field, original)
+    run.request_payload["packages"] = ["package-b"]
+    assert not rr._scope_matches(run, 0, [host], approval)
+
+
+def test_approval_cannot_expand_host_set():
+    run, host = _scope_fixture()
+    scope = rr._approval_scope(run, 0, [host])
+    other = SimpleNamespace(**{**vars(host), "id": 8})
+    assert not rr._scope_matches(run, 0, [host, other], {"digest": rr._scope_digest(scope)})
+
+
+def test_lock_execution_hosts_refuses_overlapping_patch_work(monkeypatch):
+    _, host = _scope_fixture()
+    host.is_online = True
+    db = AsyncMock()
+    locked = MagicMock()
+    locked.scalars.return_value.all.return_value = [host]
+    busy = MagicMock()
+    busy.first.return_value = (7,)
+    db.execute.side_effect = [locked, busy]
+    license_check = MagicMock()
+    monkeypatch.setattr(rr, "_ensure_patch_license_for_host", license_check)
+    with pytest.raises(ValueError, match="active patch work"):
+        asyncio.run(rr._lock_execution_hosts(db, [host]))
+    license_check.assert_not_called()
+
+
+def test_lock_execution_hosts_requires_license(monkeypatch):
+    _, host = _scope_fixture()
+    host.is_online = True
+    db = AsyncMock()
+    locked = MagicMock()
+    locked.scalars.return_value.all.return_value = [host]
+    busy = MagicMock()
+    busy.first.return_value = None
+    db.execute.side_effect = [locked, busy]
+    monkeypatch.setattr(rr, "_ensure_patch_license_for_host",
+                        MagicMock(side_effect=HTTPException(403, "invalid license")))
+    with pytest.raises(HTTPException):
+        asyncio.run(rr._lock_execution_hosts(db, [host]))
