@@ -200,7 +200,8 @@ jobs:
         run: docker compose --env-file "$RUNNER_TEMP/pm-e2e.env" -p pm-ci-e2e up -d --build db backend frontend
       - name: Install disposable signed license and verify readiness
         run: |
-          docker compose --env-file "$RUNNER_TEMP/pm-e2e.env" -p pm-ci-e2e exec -T backend sh -c 'mkdir -p /opt/patchmaster && cat > /opt/patchmaster/license.key' < "$RUNNER_TEMP/pm-e2e.license"
+          docker compose --env-file "$RUNNER_TEMP/pm-e2e.env" -p pm-ci-e2e exec -T backend sh -c 'umask 077; mkdir -p /opt/patchmaster && cat > /opt/patchmaster/license.key' < "$RUNNER_TEMP/pm-e2e.license"
+          docker compose --env-file "$RUNNER_TEMP/pm-e2e.env" -p pm-ci-e2e exec -T backend python -c 'from license import get_license_info; d=get_license_info(force_refresh=True); assert d["valid"] and d["activated"] and not d["expired"], "Disposable PM2 license rejected by shipping verifier"'
           for i in $(seq 1 60); do
             if curl -fsS http://127.0.0.1:3000/api/health >/dev/null 2>&1 &&
               curl -fsS http://127.0.0.1:3000/api/license/status | python -c 'import json,sys; d=json.load(sys.stdin); assert d["valid"] and d["activated"] and not d["expired"]'; then
