@@ -1,4 +1,6 @@
-from datetime import datetime
+from datetime import datetime, timezone
+import secrets
+import time
 
 def _utcnow():
     """Timezone-aware UTC now as naive datetime for DB storage."""
@@ -9,13 +11,15 @@ import os
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import desc, func, select, true
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.ops_queue import enqueue_operation
 from auth import require_role
 from database import async_session, get_db
+from evidence import create_bundle
+from recovery_attestation import (CHALLENGE_TTL, isolated_target_ids, trusted_verifier, verify_receipt, verified_run)
 from models.db_models import (
     AuditLog,
     BackupConfig,
@@ -152,6 +156,165 @@ async def launch_restore_drill(
     raise HTTPException(409, "Isolated recovery target and verified recovery authority required")
 
 
+class RecoveryChallengeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    config_id: int = Field(gt=0)
+    backup_log_id: int = Field(gt=0)
+    target_host_id: int = Field(gt=0)
+    artifact_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    target_rto_minutes: Optional[float] = Field(default=None, gt=0, le=10080, allow_inf_nan=False)
+    target_rpo_minutes: Optional[float] = Field(default=None, gt=0, le=525600, allow_inf_nan=False)
+
+
+class RecoveryReceiptRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    body: dict
+    signature: str = Field(min_length=80, max_length=100)
+
+
+def _epoch(value: datetime) -> int:
+    return int(value.replace(tzinfo=timezone.utc).timestamp()) if value.tzinfo is None else int(value.timestamp())
+
+
+async def _challenge_run(db, run_id):
+    run = await db.get(RestoreDrillRun, run_id, with_for_update=True)
+    if not run or run.status != JobStatus.pending:
+        raise HTTPException(409, "No pending recovery challenge")
+    challenge = (run.summary or {}).get("challenge")
+    if not isinstance(challenge, dict) or challenge.get("run_id") != run_id:
+        raise HTTPException(409, "Recovery challenge unavailable")
+    if int(time.time()) >= challenge.get("expires_at", 0):
+        raise HTTPException(409, "Recovery challenge expired")
+    return run, dict(challenge)
+
+
+async def _revalidate_recovery_binding(db, challenge):
+    config = await db.get(BackupConfig, challenge["config_id"])
+    log = await db.get(BackupLog, challenge["backup_log_id"])
+    source = await db.get(Host, challenge["source_host_id"])
+    target = await db.get(Host, challenge["target_host_id"])
+    try:
+        allowed = isolated_target_ids()
+        trusted_verifier()
+    except ValueError:
+        raise HTTPException(503, "Recovery authority or isolation configuration unavailable") from None
+    if (not config or not log or not source or not target
+            or config.host_id != source.id or log.config_id != config.id
+            or log.status != JobStatus.success or not log.completed_at
+            or _epoch(log.completed_at) != challenge["backup_completed_at"]
+            or config.backup_type.value not in {"full_system", "vm"}
+            or target.id not in allowed or target.id == source.id
+            or target.ip == source.ip or target.tenant_id != source.tenant_id
+            or source.tenant_id != challenge["tenant_id"]
+            or not source.agent_id or not target.agent_id or source.agent_id == target.agent_id
+            or source.agent_id != challenge["source_agent_id"]
+            or target.agent_id != challenge["target_agent_id"]):
+        raise HTTPException(409, "Recovery source, backup or isolated target changed")
+    return source
+
+
+@router.post("/attestation-challenges", status_code=201)
+async def create_recovery_challenge(
+    body: RecoveryChallengeRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_role(UserRole.admin)),
+):
+    config = await db.get(BackupConfig, body.config_id)
+    if not config:
+        raise HTTPException(404, "Backup config not found")
+    log = await _select_backup_log(db, config.id, body.backup_log_id)
+    source = await db.get(Host, config.host_id)
+    target = await db.get(Host, body.target_host_id)
+    if not source or not target or not log.completed_at:
+        raise HTTPException(409, "Recovery source, backup or isolated target unavailable")
+    issued = int(time.time())
+    challenge = {
+        "version": 1, "nonce": secrets.token_hex(32), "requester_id": current_user.id,
+        "source_host_id": source.id, "source_agent_id": source.agent_id,
+        "target_host_id": target.id, "target_agent_id": target.agent_id,
+        "tenant_id": source.tenant_id, "config_id": config.id, "backup_log_id": log.id,
+        "backup_completed_at": _epoch(log.completed_at), "artifact_sha256": body.artifact_sha256,
+        "issued_at": issued, "expires_at": issued + CHALLENGE_TTL,
+        "target_rto_minutes": body.target_rto_minutes, "target_rpo_minutes": body.target_rpo_minutes,
+    }
+    await _revalidate_recovery_binding(db, challenge)
+    run = RestoreDrillRun(config_id=config.id, host_id=source.id, backup_log_id=log.id,
+                          status=JobStatus.pending, requested_by=current_user.username,
+                          target_path="", target_rto_minutes=body.target_rto_minutes,
+                          target_rpo_minutes=body.target_rpo_minutes, summary={})
+    db.add(run)
+    await db.flush()
+    challenge["run_id"] = run.id
+    run.summary = {"challenge": challenge, "attestation_state": "awaiting_independent_approval"}
+    await db.commit()
+    return {"run_id": run.id, "state": "awaiting_independent_approval", "challenge": challenge}
+
+
+@router.post("/attestation-challenges/{run_id}/approve")
+async def approve_recovery_challenge(
+    run_id: int,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_role(UserRole.admin)),
+):
+    run, challenge = await _challenge_run(db, run_id)
+    if challenge.get("approver_id") is not None or current_user.id == challenge["requester_id"]:
+        raise HTTPException(403, "Independent approval required; challenge already approved or self-approval")
+    requester = await db.get(User, challenge["requester_id"])
+    if not requester or not requester.is_active or requester.role != UserRole.admin:
+        raise HTTPException(409, "Requester no longer authorized")
+    await _revalidate_recovery_binding(db, challenge)
+    challenge.update(approver_id=current_user.id, approved_at=int(time.time()))
+    run.summary = {"challenge": challenge, "attestation_state": "awaiting_external_verification"}
+    await db.commit()
+    return {"run_id": run.id, "state": "awaiting_external_verification", "challenge": challenge}
+
+
+@router.post("/attestation-challenges/{run_id}/receipt")
+async def submit_recovery_receipt(
+    run_id: int,
+    body: RecoveryReceiptRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_role(UserRole.admin)),
+):
+    run, challenge = await _challenge_run(db, run_id)
+    receipt = body.model_dump()
+    if not verify_receipt(challenge, receipt, require_submission_window=True):
+        raise HTTPException(409, "Recovery receipt invalid, incomplete or expired")
+    for user_id in (challenge["requester_id"], challenge["approver_id"]):
+        actor = await db.get(User, user_id)
+        if not actor or not actor.is_active or actor.role != UserRole.admin:
+            raise HTTPException(409, "Recovery authorization no longer valid")
+    source = await _revalidate_recovery_binding(db, challenge)
+    # Receipt records independent observed recovery; this endpoint never
+    # invokes the backup restore API or sends a mutation to the source.
+    observation = receipt["body"]
+    rto_seconds = float(observation["completed_at"] - observation["started_at"])
+    rpo_minutes = float(observation["started_at"] - observation["recovered_data_at"]) / 60
+    rto_target = challenge.get("target_rto_minutes")
+    rpo_target = challenge.get("target_rpo_minutes")
+    within = None if rto_target is None and rpo_target is None else (
+        (rto_target is None or rto_seconds <= rto_target * 60)
+        and (rpo_target is None or rpo_minutes <= rpo_target)
+    )
+    try:
+        await create_bundle(db, job_id=f"restore:{run.id}",
+                            tenant_id=str(source.tenant_id) if source.tenant_id is not None else None,
+                            items=[{"step": "recovery", "kind": "independent_attestation", "payload": receipt}],
+                            require_signature=True)
+    except ValueError:
+        raise HTTPException(503, "Evidence signing authority unavailable") from None
+    run.status = JobStatus.success
+    run.started_at = datetime.fromtimestamp(observation["started_at"], timezone.utc).replace(tzinfo=None)
+    run.completed_at = datetime.fromtimestamp(observation["completed_at"], timezone.utc).replace(tzinfo=None)
+    run.actual_rto_seconds = rto_seconds
+    run.actual_rpo_minutes = rpo_minutes
+    run.within_sla = within
+    run.summary = {"challenge": challenge, "receipt": receipt, "attestation_state": "verified"}
+    await db.commit()
+    return {"run_id": run.id, "state": "verified", "actual_rto_seconds": rto_seconds,
+            "drill_reference_rpo_minutes": rpo_minutes, "within_sla": within}
+
+
 @router.get("/runs", response_model=list[RestoreDrillRunOut])
 async def list_restore_drills(
     config_id: Optional[int] = Query(None),
@@ -173,21 +336,22 @@ async def restore_drill_insights(
 ):
     runs = (await db.execute(select(RestoreDrillRun).where(_run_scope(current_user)))).scalars().all()
     total = len(runs)
-    successful = 0  # Legacy runs did not persist independently verified recovery evidence.
-    unverified = sum(1 for r in runs if r.status == JobStatus.success)
+    verified = [r for r in runs if verified_run(r)]
+    successful = len(verified)
+    unverified = sum(1 for r in runs if r.status == JobStatus.success) - successful
     failed = sum(1 for r in runs if r.status == JobStatus.failed)
     pending = sum(1 for r in runs if r.status in {JobStatus.pending, JobStatus.running})
-    sla_ok = sum(1 for r in runs if r.within_sla is True)
-    sla_breach = sum(1 for r in runs if r.within_sla is False)
+    sla_ok = sum(1 for r in verified if r.within_sla is True)
+    sla_breach = sum(1 for r in verified if r.within_sla is False)
     avg_rto = (
-        (sum(float(r.actual_rto_seconds or 0.0) for r in runs if r.actual_rto_seconds is not None) /
-         max(sum(1 for r in runs if r.actual_rto_seconds is not None), 1))
-        if runs else 0.0
+        (sum(float(r.actual_rto_seconds or 0.0) for r in verified if r.actual_rto_seconds is not None) /
+         max(sum(1 for r in verified if r.actual_rto_seconds is not None), 1))
+        if verified else 0.0
     )
     avg_rpo = (
-        (sum(float(r.actual_rpo_minutes or 0.0) for r in runs if r.actual_rpo_minutes is not None) /
-         max(sum(1 for r in runs if r.actual_rpo_minutes is not None), 1))
-        if runs else 0.0
+        (sum(float(r.actual_rpo_minutes or 0.0) for r in verified if r.actual_rpo_minutes is not None) /
+         max(sum(1 for r in verified if r.actual_rpo_minutes is not None), 1))
+        if verified else 0.0
     )
     latest = (
         await db.execute(

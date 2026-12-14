@@ -208,9 +208,30 @@ async def _maintenance_window(defn: GateDefinition, ctx: dict) -> GateResult:
 
 
 async def _restore_drill(defn: GateDefinition, ctx: dict) -> GateResult:
-    # Policy JSON and HTTP success are not independently authenticated
-    # recovery observations. Until a trusted verifier is wired, fail closed.
-    return _make_result(defn, GateStatus.failed.value, {}, "verified_recovery_evidence_required")
+    from sqlalchemy import select
+    from models.db_models import RestoreDrillRun, JobStatus
+    from recovery_attestation import verified_run
+
+    session = ctx.get("session")
+    hosts = _hosts(ctx)
+    if session is None or not hosts:
+        return _make_result(defn, GateStatus.failed.value, {}, "verified_recovery_evidence_required")
+    max_age = defn.parameters.get("max_age_seconds", 7 * 86400)
+    if type(max_age) is not int or not 1 <= max_age <= 30 * 86400:
+        return _make_result(defn, GateStatus.failed.value, {}, "invalid_recovery_evidence_age")
+    verified = []
+    for host in hosts:
+        if not getattr(host, "agent_id", None):
+            return _make_result(defn, GateStatus.failed.value, {}, "verified_recovery_evidence_required")
+        rows = (await session.execute(select(RestoreDrillRun).where(
+            RestoreDrillRun.host_id == host.id, RestoreDrillRun.status == JobStatus.success
+        ).order_by(RestoreDrillRun.completed_at.desc().nullslast()).limit(20))).scalars().all()
+        match = next((r for r in rows if verified_run(r, host, max_age_seconds=max_age)
+                      and r.within_sla is not False), None)
+        if match is None:
+            return _make_result(defn, GateStatus.failed.value, {"host_id": host.id}, "verified_recovery_evidence_required")
+        verified.append({"host_id": host.id, "drill_id": match.id})
+    return _make_result(defn, GateStatus.passed.value, {"verified_drills": verified}, "ok")
 
 
 async def _restore_capable(defn: GateDefinition, ctx: dict) -> GateResult:
