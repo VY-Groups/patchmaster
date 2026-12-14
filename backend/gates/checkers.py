@@ -19,7 +19,9 @@ def _now() -> datetime:
 
 
 def _hosts(ctx: dict) -> list:
-    return list(ctx.get("hosts") or [])
+    hosts = ctx.get("hosts")
+    # A mapping, string or solitary host object is not a verified selection.
+    return list(hosts) if isinstance(hosts, (list, tuple)) else []
 
 
 def _param(defn: GateDefinition, ctx: dict, key: str, default: Any = None) -> Any:
@@ -315,9 +317,15 @@ async def check_gate(defn: GateDefinition, ctx: dict) -> GateResult:
         return _make_result(defn, GateStatus.failed.value, {}, f"unknown_gate_type: {defn.type}")
     host_gates = {"host_reachable", "heartbeat_alive", "disk_space", "snapshot_present",
                   "service_health", "drift_clean", "restore_capable", "maintenance_window"}
-    if defn.type in host_gates and not _hosts(ctx or {}):
-        return _make_result(defn, GateStatus.failed.value, {}, "no_hosts_to_verify")
+    if not isinstance(ctx, dict):
+        return _make_result(defn, GateStatus.failed.value, {}, "invalid_gate_context")
+    if defn.type in host_gates:
+        hosts = ctx.get("hosts")
+        if hosts is not None and not isinstance(hosts, (list, tuple)):
+            return _make_result(defn, GateStatus.failed.value, {}, "invalid_host_selection")
+        if not _hosts(ctx):
+            return _make_result(defn, GateStatus.failed.value, {}, "no_hosts_to_verify")
     try:
-        return await checker(defn, ctx or {})
+        return await checker(defn, ctx)
     except Exception as exc:  # pragma: no cover - defensive
         return _make_result(defn, GateStatus.failed.value, {}, f"checker_error: {exc}")
