@@ -151,6 +151,7 @@ def test_lock_execution_hosts_requires_license(monkeypatch):
 @pytest.mark.parametrize("bad_post", [
     [{"type": "not-a-real-gate"}], [{"type": []}], "not-a-list",
     [{"type": "host_reachable", "timeout_seconds": 0}],
+    [{"type": "host_reachable", "severity": []}],
 ])
 def test_invalid_post_gate_prevents_any_job_admission(monkeypatch, bad_post):
     policy = SimpleNamespace(

@@ -389,3 +389,49 @@ def test_real_feed_sync_is_idempotent_and_rejects_malformed_batch(monkeypatch):
         finally:
             await engine.dispose()
     asyncio.run(exercise())
+
+
+def test_real_airgap_manifest_persistence_and_reverification(monkeypatch):
+    """Commit/read on a separate connection, refuse replay and modified evidence."""
+    import json
+    from sqlalchemy import select
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+    from models.db_models import EvidenceBundle
+    from models.db_models.evidence import AirgapSourceManifest
+    from test_airgap_trust import _signed
+    from airgap import import_bundle, read_verified_source_manifest
+
+    monkeypatch.delenv("PM_EVIDENCE_SIGNING_KEY", raising=False)
+
+    async def exercise():
+        dbname = "pm_migrate_airgap_manifest"
+        await _reset_db(dbname)
+        await _migrate(dbname)
+        engine = create_async_engine(_url_for(dbname))
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        signed, policy, _ = _signed()
+        try:
+            async with factory.begin() as session:
+                assert (await import_bundle(session, signed, policy))["ok"]
+                local_id = (await session.execute(select(EvidenceBundle.id))).scalar_one()
+            async with factory.begin() as session:
+                assert await read_verified_source_manifest(session, local_id, policy) == signed
+                assert not (await import_bundle(session, signed, policy))["ok"]
+                with pytest.raises(ValueError):
+                    await read_verified_source_manifest(session, local_id, {**policy, "tenant_id": "other"})
+                source = await session.get(AirgapSourceManifest, local_id)
+                record = json.loads(source.record)
+                record["verified_at"] -= 1
+                source.record = json.dumps(record)
+                await session.flush()
+                with pytest.raises(ValueError):
+                    await read_verified_source_manifest(session, local_id, policy)
+                record["manifest"]["items"][0]["payload"]["ok"] = False
+                source.record = json.dumps(record)
+                await session.flush()
+                with pytest.raises(ValueError):
+                    await read_verified_source_manifest(session, local_id, policy)
+        finally:
+            await engine.dispose()
+
+    asyncio.run(exercise())
