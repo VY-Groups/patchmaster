@@ -754,8 +754,42 @@ async def proxy_patch(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(require_role(UserRole.admin, UserRole.operator)),
 ):
-    await _ensure_patch_license(host_ip, db)
-    return await _post(host_ip, "/patch/execute", body, db)
+    if type(body.get("dry_run", False)) is not bool:
+        raise HTTPException(422, "dry_run must be a JSON boolean")
+    if body.get("dry_run") is True:
+        # No package operations are admitted by the agent in dry-run mode.
+        await _ensure_patch_license(host_ip, db)
+        return await _post(host_ip, "/patch/execute", body, db)
+    from execution_authority import signed_patch_request
+    from api.jobs_v2 import _ensure_patch_license_for_host
+
+    if not _is_valid_ip(host_ip):
+        raise HTTPException(400, "Invalid agent address")
+    if user.role != UserRole.admin:
+        raise HTTPException(403, "Direct signed patch execution requires an administrator")
+    hosts = (await db.execute(select(Host).where(Host.ip == host_ip))).scalars().all()
+    if len(hosts) != 1:
+        raise HTTPException(409, "Unique registered agent identity required")
+    host = hosts[0]
+    _ensure_patch_license_for_host(host)
+    try:
+        payload, url, tls, headers = signed_patch_request(host, body, requester_id=user.id)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from None
+    try:
+        async with httpx.AsyncClient(timeout=120.0, verify=tls,
+                                     follow_redirects=False, trust_env=False) as client:
+            response = await client.post(url, json=payload, headers=headers)
+        if response.status_code not in (200, 202):
+            # Never retry another port or destination after possible admission.
+            raise HTTPException(409, "Agent refused execution; reconcile the execution ID")
+        result = response.json()
+        if (not isinstance(result, dict) or result.get("status") != "started"
+                or result.get("execution_id") != payload["execution_id"]):
+            raise HTTPException(502, "Agent acknowledgement unverified; reconcile the execution ID")
+        return result
+    except (httpx.HTTPError, ValueError):
+        raise HTTPException(502, "Agent outcome uncertain; reconcile the execution ID") from None
 
 
 # --- Offline ---
@@ -943,6 +977,11 @@ async def server_patch(
     Initiates a server-side patch job. Returns a Job ID immediately.
     The actual work (download, push, install) happens in the background.
     """
+    # The legacy worker downloads and executes unsigned artifacts, and its
+    # polling cannot bind a terminal result to a unique execution. Do not
+    # admit real mutation through that path before its protocol is migrated.
+    if body.get("dry_run") is not True:
+        raise HTTPException(409, "Signed artifact execution workflow required")
     # Verify host
     result = await db.execute(select(Host).where(Host.ip == host_ip))
     host = result.scalars().first()
@@ -997,6 +1036,8 @@ async def _server_patch_worker(job_id: int, host_ip: str, body: dict):
             job.output = "\n".join(log)
 
         try:
+            if body.get("dry_run") is not True:
+                raise ValueError("Unsigned legacy server patch execution refused")
             packages = body.get("packages", [])
             hold = [str(x).strip() for x in (body.get("hold") or []) if str(x).strip()]
             dry_run = body.get("dry_run", False)
@@ -1120,10 +1161,11 @@ async def _server_patch_worker(job_id: int, host_ip: str, body: dict):
                     },
                     db=db,
                 )
-                update_log(f"Agent patch started: {patch_result}")
-                job.status = JobStatus.success
+                update_log("Agent accepted a dry-run request; completion is unverified.")
+                job.status = JobStatus.failed
                 job.result = {
-                    "success": True,
+                    "success": False,
+                    "reason": "unverified_agent_completion",
                     "fallback": "direct_agent_patch",
                     "agent_response": patch_result,
                 }

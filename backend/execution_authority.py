@@ -1,0 +1,93 @@
+"""Controller-only direct patch authorization and configured TLS trust."""
+import base64
+import hashlib
+import ipaddress
+import json
+import os
+import re
+import ssl
+import time
+
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+DOMAIN = b"PatchMaster/agent-patch-execution/v1\x00"
+ID = re.compile(r"[0-9a-f]{32}")
+PACKAGE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9.+_-]{0,199}")
+OPTIONS = {"dry_run", "auto_snapshot", "auto_rollback", "security_only",
+           "exclude_kernel", "auto_reboot"}
+FIELDS = OPTIONS | {"execution_id", "packages", "hold"}
+
+
+def _json(body):
+    return json.dumps(body, sort_keys=True, separators=(",", ":"),
+                      allow_nan=False).encode("utf-8")
+
+
+def canonical(body):
+    return DOMAIN + _json(body)
+
+
+def signed_patch_request(host, request, *, requester_id):
+    """Only call after RBAC, registered identity and current license checks.
+
+    The direct administrator path is not an independent rollout approval.
+    No user-controlled URL, public key, CA, or global token fallback.
+    """
+    if not isinstance(request, dict) or set(request) - FIELDS:
+        raise ValueError("Unsupported signed patch fields")
+    execution_id = request.get("execution_id")
+    if not isinstance(execution_id, str) or not ID.fullmatch(execution_id):
+        raise ValueError("Stable 32-character lowercase hex execution_id required")
+    for field in ("packages", "hold"):
+        values = request.get(field, [])
+        if (not isinstance(values, list) or len(values) > 10000
+                or any(not isinstance(value, str) or not PACKAGE.fullmatch(value) for value in values)
+                or len(values) != len(set(values))):
+            raise ValueError("Invalid package selection")
+    if request.get("hold"):
+        raise ValueError("Verified hold enforcement unavailable")
+    if any(type(request[k]) is not bool for k in OPTIONS if k in request):
+        raise ValueError("Patch options must be JSON booleans")
+    if request.get("dry_run", False):
+        raise ValueError("Mutation grant cannot authorize a dry run")
+    if request.get("auto_snapshot", True) is not True:
+        raise ValueError("Pre-patch snapshot required for signed execution")
+    identity = host.agent_id
+    token = host.agent_token
+    if (not isinstance(identity, str) or not identity.strip()
+            or not isinstance(token, str) or not token.strip()
+            or type(requester_id) is not int or requester_id <= 0):
+        raise ValueError("Registered agent and requester identity required")
+    try:
+        address = ipaddress.ip_address(host.ip)
+        if "%" in host.ip:
+            raise ValueError("Scoped address")
+        trust = json.loads(os.environ.get("PM_AGENT_EXECUTION_TLS_MAP", "{}"))
+        entry = trust[identity]
+        if set(entry) != {"ip", "port", "ca_file"} or ipaddress.ip_address(entry["ip"]) != address:
+            raise ValueError("Trust entry mismatch")
+        port = entry["port"]
+        ca_file = entry["ca_file"]
+        if type(port) is not int or not 1 <= port <= 65535 or not os.path.isabs(ca_file):
+            raise ValueError("Invalid TLS configuration")
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        tls.minimum_version = ssl.TLSVersion.TLSv1_2
+        tls.load_verify_locations(cafile=ca_file)
+        seed = base64.b64decode(os.environ.get("PM_AGENT_EXECUTION_SIGNING_KEY", ""), validate=True)
+        key = Ed25519PrivateKey.from_private_bytes(seed)
+    except (KeyError, TypeError, ValueError, OSError, AttributeError):
+        raise ValueError("Per-agent execution signing or TLS trust unavailable") from None
+    payload = dict(request)
+    payload["dry_run"] = False
+    issued = int(time.time())
+    body = {"version": 1, "operation": "patch", "agent_id": identity,
+            "execution_id": execution_id, "requester_id": requester_id,
+            "payload_sha256": hashlib.sha256(_json(payload)).hexdigest(),
+            "issued_at": issued, "expires_at": issued + 300}
+    payload["authorization"] = {
+        "body": body, "signature": base64.b64encode(key.sign(canonical(body))).decode("ascii"),
+    }
+    authority = f"[{address}]" if address.version == 6 else str(address)
+    return payload, f"https://{authority}:{port}/patch/execute", tls, {
+        "Authorization": "Bearer " + token.strip(),
+    }

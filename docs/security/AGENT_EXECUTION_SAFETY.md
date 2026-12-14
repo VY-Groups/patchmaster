@@ -38,3 +38,34 @@ trusted deployment provisioning or signed recovery-report exchange is included
 yet. Upload/URL restore is refused until a signed artifact workflow exists.
 Full-system restore initiation is not verified recovery. Legacy backup and
 other synchronous mutation paths remain separate outstanding acceptance gates.
+
+
+## Controller direct patch grants (v1)
+
+Real /patch/execute requests require an Ed25519 controller grant, binding
+the full JSON payload, registered agent identity, administrator identity,
+stable execution ID and a validity interval of at most five minutes.
+The controller requires a unique registered host, active OS patch license,
+per-host token and a configured HTTPS destination with certificate/IP
+verification. No alternate-port retry after uncertain admission.
+
+Protected controller configuration: PM_AGENT_EXECUTION_SIGNING_KEY is a
+base64 raw Ed25519 seed (separate from evidence/recovery keys).
+PM_AGENT_EXECUTION_TLS_MAP is a JSON object keyed by registered agent ID,
+with ip, port and absolute ca_file fields for an independently provisioned
+TLS listener or secured local TLS termination. Agent configuration:
+PM_AGENT_EXECUTION_ID and PM_AGENT_EXECUTION_PUBLIC_KEY (base64 raw key).
+Provision state directory permissions and distinct trust keys out of band.
+There is no self-signed trust-on-first-use or automatic key distribution.
+
+Clients must provide a stable lowercase 32-hex execution_id per intended
+operation and reuse it on retries. Durable consumption happens before the
+worker starts. Duplicate IDs are refused, not executed again. Do not
+discard consumption markers on ordinary restart. A lost acknowledgement
+is uncertain, not permission to generate another ID.
+
+Legacy real server-side patch workflow is refused pending signed artifact
+and correlated result integration. Direct administrator authorization is
+not independent two-person rollout approval. Other mutation endpoints,
+UI migration, key lifecycle, authenticated correlated result retrieval
+and real TLS/OS acceptance remain pending.

@@ -152,3 +152,52 @@ def test_snapshot_digest_mismatch_prevents_package_manager_calls(monkeypatch, tm
     assert result["success"] is False
     assert result["verified"] is False
     assert not manager.mock_calls
+
+
+def test_signed_patch_grant_rejects_tamper_and_durable_replay(monkeypatch, tmp_path):
+    import base64
+    import time
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from agent.agent_parts import execution_authorization as auth
+
+    key = Ed25519PrivateKey.generate()
+    public = key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    monkeypatch.setenv("PM_AGENT_EXECUTION_PUBLIC_KEY", base64.b64encode(public).decode())
+    monkeypatch.setenv("PM_AGENT_EXECUTION_ID", "test-host")
+    monkeypatch.setattr(agent, "STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(agent, "JOB_STATUS", {"state": "idle"})
+    monkeypatch.setattr(agent, "record_job", MagicMock())
+    monkeypatch.setattr(agent, "_load_valid_tokens", lambda: ["test-token"])
+    work = MagicMock(return_value={"success": True, "execution_performed": True})
+    monkeypatch.setattr(executor, "_run_patch_task", work)
+    workers = []
+    real_thread = threading.Thread
+    def track_thread(*args, **kwargs):
+        thread = real_thread(*args, **kwargs)
+        workers.append(thread)
+        return thread
+    monkeypatch.setattr(agent.threading, "Thread", track_thread)
+    now = int(time.time())
+    payload = {"packages": ["libssl-dev"], "execution_id": "a" * 32, "dry_run": False}
+    body = {"version": 1, "operation": "patch", "agent_id": "test-host",
+            "execution_id": payload["execution_id"], "requester_id": 1,
+            "payload_sha256": auth.payload_hash(payload), "issued_at": now - 1,
+            "expires_at": now + 60}
+    grant = {"body": body, "signature": base64.b64encode(key.sign(auth.canonical(body))).decode()}
+    client = agent.app.test_client()
+    headers = {"Authorization": "Bearer test-token"}
+    def send(data):
+        return client.post("/patch/execute", json=data, headers=headers)
+    assert send(payload).status_code == 403
+    assert send({**payload, "packages": ["other"], "authorization": grant}).status_code == 403
+    work.assert_not_called()
+    assert send({**payload, "authorization": grant}).get_json()["execution_id"] == "a" * 32
+    for worker in workers:
+        worker.join(5)
+    work.assert_called_once()
+    assert (tmp_path / ("execution-used-" + "a" * 32)).exists()
+    assert agent.JOB_STATUS["execution_id"] == "a" * 32
+    monkeypatch.setattr(agent, "JOB_STATUS", {"state": "idle"})
+    assert send({**payload, "authorization": grant}).status_code == 409
+    work.assert_called_once()

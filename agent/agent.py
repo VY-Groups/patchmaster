@@ -673,7 +673,7 @@ def _claim_patch_execution(job_type="patch"):
     return path
 
 
-def run_async_job(job_type, target_func, *args, **kwargs):
+def run_async_job(job_type, target_func, *args, execution_admission=None, **kwargs):
     """Atomically admit one worker; never replay an interrupted patch."""
     with _JOB_ADMISSION_LOCK:
         if JOB_STATUS["state"] == "running":
@@ -682,8 +682,24 @@ def run_async_job(job_type, target_func, *args, **kwargs):
             fence = _claim_patch_execution(job_type)
         except OSError:
             return False, "Execution fence exists or is unavailable; reconciliation required"
+        execution_id = None
+        if execution_admission is not None:
+            try:
+                execution_id = execution_admission()
+            except ValueError:
+                try:
+                    _release_execution_fence(fence)
+                except OSError:
+                    return False, "Execution fence release failed; reconciliation required"
+                return False, "Execution authorization expired or already consumed"
+            except OSError:
+                # Never release an uncertain persistent admission.
+                return False, "Execution admission storage unavailable; reconciliation required"
+        JOB_STATUS.pop("execution_id", None)
         JOB_STATUS.update(state="running", current_job=job_type, started_at=time.time(),
                           progress=0, log=[], last_result=None)
+        if execution_id is not None:
+            JOB_STATUS["execution_id"] = execution_id
 
         def wrapper():
             result = {"success": False, "error": "Worker did not complete"}
@@ -696,8 +712,11 @@ def run_async_job(job_type, target_func, *args, **kwargs):
             finally:
                 with _JOB_ADMISSION_LOCK:
                     try:
-                        record_job({"type": job_type, "status": state, "result": result,
-                                    "ts": time.time()})
+                        event = {"type": job_type, "status": state, "result": result,
+                                 "ts": time.time()}
+                        if execution_id is not None:
+                            event["execution_id"] = execution_id
+                        record_job(event)
                         # Only a successful or explicitly read-only operation
                         # releases the fence. Failed/uncertain mutation stays
                         # fenced until independently reconciled.

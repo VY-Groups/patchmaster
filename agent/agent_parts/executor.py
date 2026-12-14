@@ -206,6 +206,18 @@ def execute_patch():
     if not dry_run and hold:
         return jsonify({"error": "Verified package hold enforcement unavailable"}), 409
 
+    admission_kwargs = {}
+    execution_id = None
+    if not dry_run:
+        from .execution_authorization import verified_grant, consume_grant
+        payload = {key: value for key, value in data.items() if key != "authorization"}
+        grant = data.get("authorization")
+        body = verified_grant(payload, grant)
+        if body is None:
+            return jsonify({"error": "Signed host-bound patch authorization required"}), 403
+        execution_id = body["execution_id"]
+        admission_kwargs["execution_admission"] = lambda: consume_grant(payload, grant)
+
     ok, msg = _hub.run_async_job(
         "patch",
         _run_patch_task,
@@ -220,7 +232,11 @@ def execute_patch():
         pre_patch_script,
         post_patch_script,
         extra_flags,
+        **admission_kwargs,
     )
     if not ok:
         return jsonify({"error": msg}), 409
-    return jsonify({"status": "started", "job": "patch"})
+    response = {"status": "started", "job": "patch"}
+    if execution_id is not None:
+        response["execution_id"] = execution_id
+    return jsonify(response)
