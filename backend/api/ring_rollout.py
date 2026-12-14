@@ -408,11 +408,16 @@ async def _resolve_ring_hosts(session: AsyncSession, policy: RingRolloutPolicy, 
     return list(rows)
 
 
-async def _execute_rollout_run(run_id: int) -> dict[str, Any]:
+async def _execute_rollout_run(run_id: int, *, claim_id: str | None = None) -> dict[str, Any]:
     async with async_session() as session:
         run = await session.get(RingRolloutRun, run_id, with_for_update=True)
         if not run:
             return {"status": "missing_run", "run_id": run_id}
+        # Real execution is only admitted by the persisted queue claim. An
+        # older worker or direct call cannot resume a newer approval cycle.
+        if (not run.dry_run or claim_id is not None) and (
+                not claim_id or run.queue_job_id != claim_id or run.dispatch_state != "active"):
+            return {"status": "claim_refused", "run_id": run_id}
         if run.status != RingRolloutStatus.pending and not (run.dry_run and run.status is None):
             return {"status": "not_runnable", "run_id": run_id}
         policy = await session.get(RingRolloutPolicy, run.policy_id)
