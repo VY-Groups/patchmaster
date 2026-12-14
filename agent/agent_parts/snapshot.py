@@ -678,14 +678,15 @@ def _safe_snapshot_name(name):
 @_hub.app.route("/snapshot/rollback", methods=["POST"])
 @_hub._require_auth
 def api_rollback_snapshot():
-    data = request.get_json(silent=True) or {}
-    # Accept either 'name' directly or 'ref_job_id' (sent by backend rollback endpoint)
-    name = data.get("name") or data.get("ref_job_id")
-    name = _safe_snapshot_name(str(name)) if name else None
+    from .recovery_authorization import recover_snapshot
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "Recovery requires a JSON object"}), 400
+    name = _safe_snapshot_name(data.get("name"))
     if not name:
-        return jsonify({"error": "valid snapshot name or ref_job_id required"}), 400
-    result = _hub._rollback_snapshot(name)
-    return jsonify(result), 200 if result["success"] else 500
+        return jsonify({"error": "Explicit snapshot name required"}), 400
+    result, status = recover_snapshot(name, data.get("authorization"))
+    return jsonify(result), status
 
 
 @_hub.app.route("/snapshot/delete", methods=["POST"])

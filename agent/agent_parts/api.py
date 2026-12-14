@@ -39,12 +39,15 @@ def job_status():
 @_hub.app.route("/job/reset", methods=["POST"])
 @_hub._require_auth
 def job_reset():
-    if _hub.JOB_STATUS["state"] == "running":
-        return jsonify({"error": "Cannot reset running job"}), 400
-    _hub.JOB_STATUS["state"] = "idle"
-    _hub.JOB_STATUS["log"] = []
-    _hub.JOB_STATUS["last_result"] = None
-    return jsonify({"status": "reset"})
+    with _hub._JOB_ADMISSION_LOCK:
+        if _hub.JOB_STATUS["state"] == "running":
+            return jsonify({"error": "Cannot reset running job"}), 400
+        if os.path.lexists(os.path.join(_hub.STATE_DIR, "patch-execution.active")):
+            return jsonify({"error": "Execution reconciliation required"}), 409
+        _hub.JOB_STATUS["state"] = "idle"
+        _hub.JOB_STATUS["log"] = []
+        _hub.JOB_STATUS["last_result"] = None
+        return jsonify({"status": "reset"})
 
 
 @_hub.app.route("/health")
@@ -563,61 +566,15 @@ def archive_snapshot(name):
 @_hub.app.route("/snapshot/restore_upload", methods=["POST"])
 @_hub._require_auth
 def restore_upload():
-    """Upload a snapshot zip and restore it."""
-    if "file" not in request.files:
-        return jsonify({"error": "file required"}), 400
-    f = request.files["file"]
-    name = request.form.get("name") or Path(secure_filename(f.filename)).stem
-    safe_name = _hub._safe_snapshot_name(name)
-    if not safe_name:
-        return jsonify({"error": "Invalid snapshot name"}), 400
-    tmp_fd, tmp_path = tempfile.mkstemp(suffix=".zip")
-    os.close(tmp_fd)
-    f.save(tmp_path)
-    snap_dir = os.path.join(_hub.SNAPSHOT_DIR, safe_name)
-    os.makedirs(snap_dir, exist_ok=True)
-    try:
-        with zipfile.ZipFile(tmp_path, "r") as zip_ref:
-            _hub._safe_extract_zip(zip_ref, os.path.join(_hub.SNAPSHOT_DIR))
-        res = _hub._rollback_snapshot(safe_name)
-    except Exception as e:
-        res = {"success": False, "error": str(e)}
-    finally:
-        os.remove(tmp_path)
-    return jsonify(res), 200 if res.get("success") else 500
+    """Unverified archives cannot authorize endpoint recovery."""
+    return jsonify({"error": "Signed artifact recovery workflow required"}), 409
 
 
 @_hub.app.route("/snapshot/restore_url", methods=["POST"])
 @_hub._require_auth
 def restore_url():
-    data = request.get_json(silent=True) or {}
-    url = data.get("url")
-    name = data.get("name")
-    if not url:
-        return jsonify({"error": "url required"}), 400
-    tmp_fd, tmp_path = tempfile.mkstemp(suffix=".zip")
-    os.close(tmp_fd)
-    try:
-        urllib.request.urlretrieve(url, tmp_path)
-        if not name:
-            name = Path(url).stem or f"imported-{int(time.time())}"
-        safe_name = _hub._safe_snapshot_name(name)
-        if not safe_name:
-            return jsonify({"error": "Invalid name"}), 400
-        snap_dir = os.path.join(_hub.SNAPSHOT_DIR, safe_name)
-        os.makedirs(snap_dir, exist_ok=True)
-        with zipfile.ZipFile(tmp_path, "r") as zip_ref:
-            _hub._safe_extract_zip(zip_ref, os.path.join(_hub.SNAPSHOT_DIR))
-        res = _hub._rollback_snapshot(safe_name)
-        return jsonify(res), 200 if res.get("success") else 500
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
-    finally:
-        try:
-            os.remove(tmp_path)
-        except OSError:
-            # File may have already been deleted or is in use
-            pass
+    # Never fetch or unpack a caller-selected archive into live snapshots.
+    return jsonify({"error": "Signed artifact recovery workflow required"}), 409
 
 
 @_hub.app.route("/cleanup", methods=["POST"])

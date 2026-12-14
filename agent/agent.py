@@ -25,6 +25,7 @@ import tarfile
 import psutil
 import functools
 import hmac as _hmac
+import hashlib
 import gc
 import sys
 from pathlib import Path
@@ -639,8 +640,24 @@ def record_job(job_data):
 _JOB_ADMISSION_LOCK = threading.Lock()
 
 
-def _claim_patch_execution():
-    """Exclusive persistent crash fence for this agent's patch worker.
+def _sync_execution_directory():
+    # POSIX needs a directory fsync as well as a file fsync for durable names.
+    # Windows filesystem/ACL/power-loss acceptance remains a deployment gate.
+    if os.name != "nt":
+        fd = os.open(STATE_DIR, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def _release_execution_fence(path):
+    os.unlink(path)
+    _sync_execution_directory()
+
+
+def _claim_patch_execution(job_type="patch"):
+    """Exclusive persistent crash fence shared by agent workers.
 
     A surviving marker means remote effects may have occurred. Never replay
     merely because the process restarted. Only an operator with verified
@@ -649,9 +666,10 @@ def _claim_patch_execution():
     path = os.path.join(STATE_DIR, "patch-execution.active")
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as marker:
-        json.dump({"started_at": time.time(), "pid": os.getpid()}, marker)
+        json.dump({"started_at": time.time(), "pid": os.getpid(), "job_type": job_type}, marker)
         marker.flush()
         os.fsync(marker.fileno())
+    _sync_execution_directory()
     return path
 
 
@@ -660,12 +678,10 @@ def run_async_job(job_type, target_func, *args, **kwargs):
     with _JOB_ADMISSION_LOCK:
         if JOB_STATUS["state"] == "running":
             return False, "Another job is already running"
-        fence = None
-        if job_type == "patch":
-            try:
-                fence = _claim_patch_execution()
-            except OSError:
-                return False, "Patch execution fence exists or is unavailable; reconciliation required"
+        try:
+            fence = _claim_patch_execution(job_type)
+        except OSError:
+            return False, "Execution fence exists or is unavailable; reconciliation required"
         JOB_STATUS.update(state="running", current_job=job_type, started_at=time.time(),
                           progress=0, log=[], last_result=None)
 
@@ -685,8 +701,10 @@ def run_async_job(job_type, target_func, *args, **kwargs):
                         # Only a successful or explicitly read-only operation
                         # releases the fence. Failed/uncertain mutation stays
                         # fenced until independently reconciled.
-                        if fence and (state == "success" or result.get("execution_performed") is False):
-                            os.unlink(fence)
+                        reboot_pending = (result.get("reboot_scheduled") is True or
+                                          result.get("status") in ("reboot_scheduled", "shutdown_scheduled"))
+                        if not reboot_pending and (state == "success" or result.get("execution_performed") is False):
+                            _release_execution_fence(fence)
                     except Exception:
                         state = "failed"
                         result = {"success": False, "error": "Durable result or fence release failed",
@@ -699,7 +717,7 @@ def run_async_job(job_type, target_func, *args, **kwargs):
             # No thread started, so no mutation occurred.
             if fence:
                 try:
-                    os.unlink(fence)
+                    _release_execution_fence(fence)
                 except OSError:
                     pass
             JOB_STATUS.update(state="failed", progress=100,
@@ -820,7 +838,7 @@ def _verify_package_rollback(expected):
     return actual == expected
 
 
-def _rollback_snapshot(name):
+def _rollback_snapshot(name, expected_sha256=None):
     snap_dir = os.path.join(SNAPSHOT_DIR, name)
     result = {"name": name, "success": False, "verified": False, "steps": []}
     if not os.path.isdir(snap_dir):
@@ -833,17 +851,29 @@ def _rollback_snapshot(name):
             with open(meta_path) as f:
                 meta = json.load(f)
         if meta.get("mode") == "full_system":
+            if expected_sha256 is not None:
+                result["error"] = "Package recovery authorization cannot authorize system restore"
+                return result
             r = _restore_full_snapshot(meta, snap_dir)
             result["steps"].append(r)
-            result["success"] = r.get("success", False)
+            result["restore_initiated"] = r.get("success") is True
+            result["error"] = "Independent post-restore verification required"
             return result
 
-        pkg_mgr.refresh()
         packages_file = os.path.join(snap_dir, "packages.json")
         if os.path.exists(packages_file):
-            with open(packages_file) as f:
-                old_pkgs = json.load(f)
+            if expected_sha256 is not None and (
+                    os.path.islink(snap_dir) or os.path.islink(packages_file)):
+                result["error"] = "Recovery snapshot must not be a symbolic link"
+                return result
+            with open(packages_file, "rb") as f:
+                package_bytes = f.read()
+            if expected_sha256 is not None and hashlib.sha256(package_bytes).hexdigest() != expected_sha256:
+                result["error"] = "Authorized snapshot digest mismatch"
+                return result
+            old_pkgs = json.loads(package_bytes)
             expected = _package_inventory_fingerprint(old_pkgs, windows=IS_WINDOWS)
+            pkg_mgr.refresh()
             if IS_WINDOWS:
                 current_pkgs = pkg_mgr.list_installed()
                 desired = {

@@ -91,3 +91,64 @@ def test_named_patch_refuses_invalid_punctuation_without_dispatch(monkeypatch, n
     )
     assert response.status_code == 400
     submit.assert_not_called()
+
+
+def test_shared_execution_fence_blocks_other_workers_after_restart(monkeypatch, tmp_path):
+    monkeypatch.setattr(agent, "STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(agent, "JOB_STATUS", {"state": "idle"})
+    Path(tmp_path, "patch-execution.active").write_text("{}")
+    work = MagicMock()
+    for job_type in ("offline_install", "software_install", "wsus_install", "reboot"):
+        assert not agent.run_async_job(job_type, work)[0]
+    work.assert_not_called()
+
+
+def test_signed_package_recovery_is_host_bound_single_use(monkeypatch, tmp_path):
+    import base64
+    import time
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from agent.agent_parts import recovery_authorization as auth
+
+    key = Ed25519PrivateKey.generate()
+    pub = key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    monkeypatch.setenv("PM_AGENT_RECOVERY_PUBLIC_KEY", base64.b64encode(pub).decode())
+    monkeypatch.setenv("PM_AGENT_EXECUTION_ID", "fixture-host")
+    monkeypatch.setattr(agent, "STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(agent, "JOB_STATUS", {"state": "idle"})
+    monkeypatch.setattr(agent, "record_job", MagicMock())
+    rollback = MagicMock(return_value={"success": True, "verified": True})
+    monkeypatch.setattr(agent, "_rollback_snapshot", rollback)
+    now = int(time.time())
+    body = {"version": 1, "operation": "package_rollback", "agent_id": "fixture-host",
+            "snapshot": "snap-one", "snapshot_sha256": "a" * 64, "nonce": "b" * 32,
+            "issued_at": now - 1, "expires_at": now + 60}
+    def sign(value):
+        return {"body": value, "signature": base64.b64encode(key.sign(auth.canonical(value))).decode()}
+    permit = sign(body)
+    assert auth.recover_snapshot("snap-two", permit)[1] == 403
+    assert auth.recover_snapshot("snap-one", sign({**body, "agent_id": "other"}))[1] == 403
+    assert auth.recover_snapshot("snap-one", sign({**body, "issued_at": now - 100, "expires_at": now - 1}))[1] == 403
+    rollback.assert_not_called()
+    assert auth.recover_snapshot("snap-one", permit)[1] == 200
+    rollback.assert_called_once_with("snap-one", expected_sha256="a" * 64)
+    assert not Path(tmp_path, "patch-execution.active").exists()
+    assert auth.recover_snapshot("snap-one", permit)[1] == 409
+    rollback.assert_called_once()
+    rollback.return_value = {"success": True, "verified": False}
+    assert auth.recover_snapshot("snap-one", sign({**body, "nonce": "c" * 32}))[1] == 500
+    assert Path(tmp_path, "patch-execution.active").exists()
+
+
+def test_snapshot_digest_mismatch_prevents_package_manager_calls(monkeypatch, tmp_path):
+    import json
+    monkeypatch.setattr(agent, "SNAPSHOT_DIR", str(tmp_path))
+    snap = tmp_path / "snap-one"
+    snap.mkdir()
+    (snap / "packages.json").write_text(json.dumps([{"name": "sample", "version": "1"}]))
+    manager = MagicMock()
+    monkeypatch.setattr(agent, "pkg_mgr", manager)
+    result = agent._rollback_snapshot("snap-one", expected_sha256="0" * 64)
+    assert result["success"] is False
+    assert result["verified"] is False
+    assert not manager.mock_calls
