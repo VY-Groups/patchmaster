@@ -41,6 +41,7 @@ def validate_payload(payload):
 
 def run_verified_artifacts(payload, install):
     """Copy exact signed bytes to a private staging directory before mutation."""
+    installation_entered = False
     try:
         validate_payload(payload)
         with tempfile.TemporaryDirectory(prefix="verified-artifacts-", dir=_hub.STATE_DIR) as stage:
@@ -70,7 +71,11 @@ def run_verified_artifacts(payload, install):
                 if size != item["size"] or digest.hexdigest() != item["sha256"]:
                     raise ValueError("Artifact digest mismatch")
                 staged.append(target)
+            installation_entered = True
             return install(staged, True, True, False, None)
     except (OSError, ValueError):
-        return {"success": False, "execution_performed": False,
-                "error": "Signed artifact verification or staging failed"}
+        # Cleanup or installation failure after entry must never release the
+        # fence as though this were a read-only staging rejection.
+        return {"success": False, "execution_performed": installation_entered,
+                "error": ("Artifact installation outcome uncertain" if installation_entered
+                          else "Signed artifact verification or staging failed")}

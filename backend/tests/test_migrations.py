@@ -435,3 +435,57 @@ def test_real_airgap_manifest_persistence_and_reverification(monkeypatch):
             await engine.dispose()
 
     asyncio.run(exercise())
+
+
+def test_real_direct_execution_concurrent_reservation_survives_ambiguous_network(monkeypatch):
+    """The DB uniqueness gate prevents double dispatch across controller sessions."""
+    from types import SimpleNamespace
+    import httpx
+    from fastapi import HTTPException
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+    from models.db_models.patching import DirectExecution
+    from api import agent_proxy
+
+    async def exercise():
+        dbname = "pm_migrate_direct_execution"
+        await _reset_db(dbname)
+        await _migrate(dbname)
+        engine = create_async_engine(_url_for(dbname))
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        host = SimpleNamespace(id=42, agent_id="fixture", tenant_id=7)
+        user = SimpleNamespace(id=3)
+        execution_id = "a" * 32
+        payload = {"execution_id": execution_id, "authorization": {
+            "body": {"payload_sha256": "b" * 64}
+        }}
+        calls = []
+        original = httpx.AsyncClient
+
+        async def handler(request):
+            calls.append(request)
+            raise httpx.ReadTimeout("lost acknowledgement")
+
+        monkeypatch.setattr(agent_proxy.httpx, "AsyncClient",
+                            lambda **kwargs: original(transport=httpx.MockTransport(handler), **kwargs))
+
+        async def dispatch():
+            async with factory() as db:
+                with pytest.raises(HTTPException) as exc:
+                    await agent_proxy._dispatch_reserved_execution(
+                        db, host, user, payload, "https://192.0.2.1/patch/execute", True, {},
+                    )
+                return exc.value.status_code
+        try:
+            assert sorted(await asyncio.gather(dispatch(), dispatch())) == [409, 502]
+            assert len(calls) == 1
+            async with factory() as db:
+                admission = await db.get(DirectExecution, execution_id)
+                assert admission.agent_id == "fixture"
+                assert admission.payload_sha256 == "b" * 64
+                assert admission.tenant_id == 7
+            assert await dispatch() == 409
+            assert len(calls) == 1
+        finally:
+            await engine.dispose()
+
+    asyncio.run(exercise())

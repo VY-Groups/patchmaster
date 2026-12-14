@@ -50,3 +50,16 @@ def test_artifact_storage_mutation_refused_when_fenced(monkeypatch, tmp_path):
     headers = {"Authorization": "Bearer fixture-token"}
     for route in ("/offline/upload", "/offline/clear", "/snapshot/create", "/snapshot/delete", "/cleanup"):
         assert client.post(route, headers=headers).status_code == 409
+
+
+def test_install_exception_is_not_reported_as_read_only(monkeypatch, tmp_path):
+    monkeypatch.setattr(agent, "STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(agent, "OFFLINE_DIR", str(tmp_path))
+    raw = b"fixture"
+    (tmp_path / "sample.deb").write_bytes(raw)
+    payload = {"execution_id": "c" * 32, "artifacts": [
+        {"name": "sample.deb", "size": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
+    ]}
+    result = run_verified_artifacts(payload, MagicMock(side_effect=OSError("uncertain install")))
+    assert result["success"] is False
+    assert result["execution_performed"] is True

@@ -100,3 +100,13 @@ create/delete, queue changes and package-cache refresh share the crash
 fence. Other synchronous mutation APIs and backup worker are not yet
 unified. Artifact signing UI, automatic artifact distribution, backup
 artifact restore and independent post-reboot attestation remain pending.
+
+
+The signed execution panel now reserves a browser-local reference before
+dispatch and reads correlated outcomes by ID; it does not retry after
+lost acknowledgements. The controller's PostgreSQL reservation remains
+authoritative. Browser storage is not a distributed operator lock or a
+substitute for controller-side reconciliation. The legacy unsigned
+download-and-install UI is not enabled for mutation. Offline manifests
+are imported from an independent authority, not generated from the
+operator's arbitrary file selection.

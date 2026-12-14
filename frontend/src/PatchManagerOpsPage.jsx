@@ -1,5 +1,6 @@
 import React, { useState, useMemo } from 'react';
 import './OpsPages.css';
+import SignedExecutionPanel from './SignedExecutionPanel';
 import { sanitizeDisplayText } from './appRuntime';
 
 /**
@@ -734,10 +735,10 @@ export default function PatchManagerOpsPage({ hosts, API, apiFetch, AppIcon, use
           <button className="btn btn-secondary" onClick={estimateScopeImpact} disabled={!selectedHost || sizeEstimate.loading}>
             {sizeEstimate.loading ? 'Estimating...' : 'Estimate Size Impact'}
           </button>
-          <button className="btn btn-lg btn-secondary" onClick={() => executePatch(true)} disabled={!selectedHost || (!!jobId && jobStatus?.status === 'running') || dryRun}>
+          <button className="btn btn-lg btn-secondary" onClick={() => executePatch(true)} disabled title="Legacy unsigned download workflow is unavailable pending signed distribution">
             {jobId && jobStatus?.status === 'running' ? 'Job Running...' : `Download Only (${patchScopeCount})`}
           </button>
-          <button className="btn btn-lg btn-success" onClick={() => executePatch(false)} disabled={!selectedHost || (!!jobId && jobStatus?.status === 'running')}>
+          <button className="btn btn-lg btn-success" onClick={() => executePatch(false)} disabled={!dryRun || !selectedHost || (!!jobId && jobStatus?.status === 'running')}>
             {jobId && jobStatus?.status === 'running' ? 'Job Running...' : dryRun ? 'Run Simulation' : `Download + Install (${patchScopeCount})`}
           </button>
         </div>
@@ -749,6 +750,17 @@ export default function PatchManagerOpsPage({ hosts, API, apiFetch, AppIcon, use
           <span className="ops-chip">Projected repo growth: {(Number(sizeEstimate.totalBytes || 0) / (1024 * 1024)).toFixed(2)} MB</span>
         </div>
       </div>
+
+      {selectedHost && (
+        <SignedExecutionPanel key={selectedHost} host={selectedHost} API={API} apiFetch={apiFetch}
+          useInterval={useInterval} mode="patch"
+          patchOptions={{ packages: effectiveScopePackages, hold: holdList, auto_snapshot: autoSnapshot,
+            auto_rollback: autoRollback, security_only: securityOnly, exclude_kernel: excludeKernel,
+            auto_reboot: autoReboot, dry_run: false }}
+          patchBlocked={dryRun || downloadOnly || updatePolicy !== 'latest' || !autoSnapshot ||
+            !effectiveScopePackages.length || !!holdPkgs.trim() || !!extraFlags.trim() ||
+            !!prePatchScript.trim() || !!postPatchScript.trim()} />
+      )}
 
       {(jobStatus || jobId) && (
         <div className="ops-panel">

@@ -705,7 +705,12 @@ def run_async_job(job_type, target_func, *args, execution_admission=None, **kwar
             result = {"success": False, "error": "Worker did not complete"}
             state = "failed"
             try:
-                result = _normalize_job_result(target_func(*args, **kwargs))
+                observed = target_func(*args, **kwargs)
+                if execution_id is not None and (
+                        not isinstance(observed, dict) or type(observed.get("success")) is not bool):
+                    result = {"success": False, "error": "Signed execution outcome is unverified"}
+                else:
+                    result = _normalize_job_result(observed)
                 state = "success" if result.get("success") is True else "failed"
             except Exception:
                 result = {"success": False, "error": "Worker execution failed"}

@@ -148,6 +148,7 @@ def _run_offline_task(
             ).start()
 
     except Exception as e:
+        result["success"] = False
         result["error"] = str(e)
         _hub.patch_gauge.set(3)
     return result
