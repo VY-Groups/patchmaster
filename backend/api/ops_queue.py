@@ -55,13 +55,33 @@ def _job_public(job: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _trim_jobs() -> None:
-    if len(_OPS_JOBS) <= _MAX_OPS_RECORDS:
+def _trim_jobs(reserve: int = 0) -> None:
+    # Never evict work which has not reached a terminal queue state.
+    excess = len(_OPS_JOBS) + reserve - _MAX_OPS_RECORDS
+    if excess <= 0:
         return
-    sorted_jobs = sorted(_OPS_JOBS.values(), key=lambda j: j.get("requested_at", ""))
-    for stale in sorted_jobs[: max(0, len(_OPS_JOBS) - _MAX_OPS_RECORDS)]:
+    terminal = {"success", "failed", "canceled", "held", "awaiting_approval", "interrupted"}
+    candidates = sorted(
+        (job for job in _OPS_JOBS.values() if job.get("status") in terminal),
+        key=lambda j: j.get("finished_at") or j.get("requested_at") or "",
+    )
+    for stale in candidates[:excess]:
         _OPS_JOBS.pop(stale["id"], None)
         _OPS_RUNNERS.pop(stale["id"], None)
+
+
+def _completion_status(op_type: str, result: Any) -> str:
+    # A completed coroutine is not proof of a successful patch rollout.
+    if op_type != "ring_rollout.run":
+        return "success"
+    status = result.get("status") if isinstance(result, dict) else None
+    return {
+        "success": "success",
+        "awaiting_approval": "awaiting_approval",
+        "hold": "held",
+        "held": "held",
+        "canceled": "canceled",
+    }.get(status, "failed")
 
 
 async def _ops_worker_loop(worker_name: str):
@@ -85,10 +105,20 @@ async def _ops_worker_loop(worker_name: str):
                 async with _OPS_LOCK:
                     job = _OPS_JOBS.get(job_id)
                     if job:
-                        job["status"] = "success"
+                        job["status"] = _completion_status(job["op_type"], result)
                         job["result"] = result if isinstance(result, dict) else {"result": result}
                         job["finished_at"] = _utc_now_iso()
                         job["worker"] = worker_name
+            except asyncio.CancelledError:
+                # Cancellation may occur after remote side effects. Record
+                # uncertainty, not a successful completion or automatic retry.
+                async with _OPS_LOCK:
+                    job = _OPS_JOBS.get(job_id)
+                    if job:
+                        job["status"] = "interrupted"
+                        job["error"] = "Worker interrupted; reconcile durable state before retry"
+                        job["finished_at"] = _utc_now_iso()
+                raise
             except Exception as exc:
                 async with _OPS_LOCK:
                     job = _OPS_JOBS.get(job_id)
@@ -105,11 +135,10 @@ async def _ops_worker_loop(worker_name: str):
 
 
 def ensure_ops_queue_started(worker_count: int = 2) -> None:
+    worker_count = max(1, min(worker_count, 32))
     active = [w for w in _OPS_WORKERS if not w.done()]
-    if len(active) >= worker_count:
-        return
-    _OPS_WORKERS.clear()
-    for idx in range(worker_count):
+    _OPS_WORKERS[:] = active
+    for idx in range(len(active), worker_count):
         _OPS_WORKERS.append(asyncio.create_task(_ops_worker_loop(f"ops-worker-{idx+1}")))
 
 
@@ -138,9 +167,11 @@ async def enqueue_operation(
         "error": None,
     }
     async with _OPS_LOCK:
+        _trim_jobs(reserve=1)
+        if len(_OPS_JOBS) >= _MAX_OPS_RECORDS:
+            raise HTTPException(503, "Operation queue at capacity")
         _OPS_JOBS[job_id] = record
         _OPS_RUNNERS[job_id] = runner
-        _trim_jobs()
     await _OPS_QUEUE.put(job_id)
     return _job_public(record)
 
