@@ -170,12 +170,13 @@ def test_drift_clean_fail_when_drifted():
 # ---- Policy / context gates ------------------------------------------------
 
 
-def test_restore_drill_passed_uses_context():
+def test_restore_drill_rejects_untrusted_policy_and_boolean():
     g = GateDefinition(type="restore_drill_passed")
-    r = _run(check_gate(g, {"drill_result": {"passed": False}}))
-    assert r.status == GateStatus.failed.value
-    r = _run(check_gate(g, {"drill_result": {"passed": True}}))
-    assert r.status == GateStatus.passed.value
+    for ctx in ({"drill_result": {"passed": False}}, {"drill_result": {"passed": True}},
+                {"run_summary": {"restore_drill": {"passed": True}}}, {"drill_result": True}):
+        r = _run(check_gate(g, ctx))
+        assert r.status == "failed"
+        assert r.reason == "verified_recovery_evidence_required"
 
 
 def test_approval_granted_uses_context():

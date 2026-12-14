@@ -86,23 +86,10 @@ class MultiTenantMiddleware(BaseHTTPMiddleware):
         self.isolation_level = isolation_level
 
     async def dispatch(self, request: Request, call_next):
+        # The tenant header is caller controlled and must never become
+        # an authorization context, including the special root ID 0.
+        # Until authenticated membership is wired, leave the context unset.
         tenant_id = None
-
-        # Extract tenant from JWT claims if available
-        # The actual user extraction is done by auth.get_current_user
-        # Here we rely on the request state set by auth middleware
-
-        # Check for tenant header (for service-to-service calls)
-        tenant_header = request.headers.get("X-Tenant-ID")
-        if tenant_header:
-            try:
-                tenant_id = int(tenant_header)
-                if tenant_id < 0 or tenant_id > 999999:  # Reasonable bounds
-                    logger.warning(f"Invalid X-Tenant-ID header: {tenant_header}")
-                    tenant_id = None
-            except ValueError:
-                logger.warning(f"Invalid X-Tenant-ID header: {tenant_header}")
-                tenant_id = None
 
         # Set tenant context
         token = _current_tenant_id.set(tenant_id)
@@ -127,8 +114,10 @@ def filter_by_tenant(query, model_class, tenant_column_name: str = "tenant_id"):
     """
     tenant_id = get_current_tenant_id()
     if tenant_id is None:
-        # No tenant context - return query as-is (legacy behavior)
-        # In strict mode, this might raise an error
+        # An unset trusted context cannot authorize tenant-scoped reads.
+        if hasattr(model_class, tenant_column_name):
+            from sqlalchemy import false
+            return query.where(false())
         return query
 
     # Apply tenant filter if the column exists

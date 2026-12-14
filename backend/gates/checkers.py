@@ -208,19 +208,9 @@ async def _maintenance_window(defn: GateDefinition, ctx: dict) -> GateResult:
 
 
 async def _restore_drill(defn: GateDefinition, ctx: dict) -> GateResult:
-    drill = ctx.get("drill_result")
-    if drill is None:
-        # fall back to run_summary
-        rs = ctx.get("run_summary") or {}
-        drill = rs.get("restore_drill") if isinstance(rs, dict) else None
-    passed = False
-    if isinstance(drill, dict):
-        passed = drill.get("passed") is True
-    elif isinstance(drill, bool):
-        passed = drill
-    if not passed:
-        return _make_result(defn, GateStatus.failed.value, {"drill": drill}, "restore_drill_failed")
-    return _make_result(defn, GateStatus.passed.value, {"drill": drill}, "ok")
+    # Policy JSON and HTTP success are not independently authenticated
+    # recovery observations. Until a trusted verifier is wired, fail closed.
+    return _make_result(defn, GateStatus.failed.value, {}, "verified_recovery_evidence_required")
 
 
 async def _restore_capable(defn: GateDefinition, ctx: dict) -> GateResult:

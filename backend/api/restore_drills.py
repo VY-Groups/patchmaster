@@ -10,7 +10,7 @@ import os
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import desc, func, select
+from sqlalchemy import desc, func, select, true
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.ops_queue import enqueue_operation
@@ -28,6 +28,14 @@ from models.db_models import (
 )
 
 router = APIRouter(prefix="/api/restore-drills", tags=["restore-drills"])
+
+
+def _host_scope(user: User):
+    return true() if user.role == UserRole.admin else Host.tenant_id.is_(None)
+
+
+def _run_scope(user: User):
+    return RestoreDrillRun.host.has(_host_scope(user))
 
 AGENT_PORT = 8080
 _GLOBAL_AGENT_API_TOKEN = os.environ.get("AGENT_API_TOKEN", "").strip()
@@ -118,70 +126,18 @@ async def _select_backup_log(session: AsyncSession, config_id: int, backup_log_i
 
 
 async def _run_restore_drill(drill_id: int) -> dict:
+    """Refuse legacy destructive execution and preserve old results."""
     async with async_session() as session:
-        run = await session.get(RestoreDrillRun, drill_id)
+        run = await session.get(RestoreDrillRun, drill_id, with_for_update=True)
         if not run:
             return {"status": "missing_run", "drill_id": drill_id}
-        config = await session.get(BackupConfig, run.config_id)
-        host = await session.get(Host, run.host_id)
-        log_obj = await session.get(BackupLog, run.backup_log_id) if run.backup_log_id else None
-        if not config or not host or not log_obj:
+        if run.status in {JobStatus.pending, JobStatus.running}:
             run.status = JobStatus.failed
-            run.summary = {"error": "Missing config/host/backup log"}
+            run.summary = {"error": "isolated_verified_recovery_required"}
             run.completed_at = _utcnow()
+            run.within_sla = None
             await session.commit()
-            return {"status": "failed", "drill_id": drill_id, "reason": "missing_config_host_or_backup"}
-
-        run.status = JobStatus.running
-        run.started_at = _utcnow()
-        await session.commit()
-
-        payload = {
-            "config_id": config.id,
-            "log_id": log_obj.id,
-            "storage_type": getattr(config, "storage_type", "local"),
-            "storage_config": getattr(config, "storage_config", {}) or {},
-            "storage_path": config.storage_path,
-            "source_path": (str(log_obj.output or "").strip() or config.storage_path),
-            "target_path": run.target_path or config.source_path,
-        }
-        started = _utcnow()
-        try:
-            async with httpx.AsyncClient(timeout=30.0) as client:
-                response = await client.post(
-                    f"http://{host.ip}:{AGENT_PORT}/backup/restore",
-                    json=payload,
-                    headers=_agent_auth_headers(host),
-                )
-            if response.status_code >= 400:
-                raise HTTPException(status_code=response.status_code, detail=response.text)
-            completed = _utcnow()
-            rto_seconds = max((completed - started).total_seconds(), 0.0)
-            detected = log_obj.completed_at or log_obj.started_at or _utcnow()
-            rpo_minutes = max((started - detected).total_seconds() / 60.0, 0.0)
-            within_sla = True
-            if run.target_rto_minutes is not None and rto_seconds > run.target_rto_minutes * 60.0:
-                within_sla = False
-            if run.target_rpo_minutes is not None and rpo_minutes > run.target_rpo_minutes:
-                within_sla = False
-            run.actual_rto_seconds = rto_seconds
-            run.actual_rpo_minutes = rpo_minutes
-            run.within_sla = within_sla
-            run.status = JobStatus.success
-            run.completed_at = completed
-            run.summary = {
-                "response_status": response.status_code,
-                "response_body": (response.text or "")[:2000],
-                "within_sla": within_sla,
-            }
-            await session.commit()
-            return {"status": "success", "drill_id": drill_id, "within_sla": within_sla}
-        except Exception as exc:
-            run.status = JobStatus.failed
-            run.completed_at = _utcnow()
-            run.summary = {"error": str(exc)}
-            await session.commit()
-            return {"status": "failed", "drill_id": drill_id, "error": str(exc)}
+        return {"status": "failed", "drill_id": drill_id, "reason": "isolated_verified_recovery_required"}
 
 
 @router.post("/run")
@@ -191,62 +147,10 @@ async def launch_restore_drill(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_role(UserRole.admin, UserRole.operator)),
 ):
-    config = (await db.execute(select(BackupConfig).where(BackupConfig.id == body.config_id))).scalar_one_or_none()
-    if not config:
-        raise HTTPException(status_code=404, detail="Backup config not found")
-    host = (await db.execute(select(Host).where(Host.id == config.host_id))).scalar_one_or_none()
-    if not host:
-        raise HTTPException(status_code=404, detail="Host not found")
-    log_obj = await _select_backup_log(db, config.id, body.backup_log_id)
+    # Never restore into the protected source or arbitrary caller paths.
+    # This legacy API has no isolated recovery destination or trusted proof.
+    raise HTTPException(409, "Isolated recovery target and verified recovery authority required")
 
-    drill = RestoreDrillRun(
-        config_id=config.id,
-        host_id=host.id,
-        backup_log_id=log_obj.id,
-        status=JobStatus.pending,
-        requested_by=getattr(current_user, "username", "system"),
-        target_path=body.target_path or config.source_path or "",
-        target_rto_minutes=body.target_rto_minutes,
-        target_rpo_minutes=body.target_rpo_minutes,
-        summary={},
-    )
-    db.add(drill)
-    await db.flush()
-
-    request_id = str(getattr(getattr(request, "state", object()), "request_id", "") or "")
-    trace_token = str(getattr(getattr(request, "state", object()), "trace_token", "") or "")
-    drill_id = drill.id
-
-    async def _runner():
-        return await _run_restore_drill(drill_id)
-
-    queue_job = await enqueue_operation(
-        op_type="restore_drill.run",
-        payload={"drill_id": drill_id, "config_id": config.id, "host_id": host.id},
-        runner=_runner,
-        requested_by=getattr(current_user, "username", "system"),
-        request_id=request_id or None,
-        trace_token=trace_token or None,
-    )
-    drill.queue_job_id = str(queue_job.get("id", ""))
-    db.add(drill)
-    db.add(
-        AuditLog(
-            user_id=getattr(current_user, "id", None),
-            action="restore_drill.launched",
-            target_type="restore_drill_run",
-            target_id=str(drill.id),
-            details={
-                "config_id": config.id,
-                "host_id": host.id,
-                "backup_log_id": log_obj.id,
-                "queue_job_id": drill.queue_job_id,
-            },
-        )
-    )
-    await db.commit()
-    await db.refresh(drill)
-    return {"status": "accepted", "run": _run_out(drill), "job": queue_job}
 
 @router.get("/runs", response_model=list[RestoreDrillRunOut])
 async def list_restore_drills(
@@ -255,7 +159,7 @@ async def list_restore_drills(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_role(UserRole.admin, UserRole.operator, UserRole.auditor)),
 ):
-    stmt = select(RestoreDrillRun).order_by(desc(RestoreDrillRun.created_at)).limit(limit)
+    stmt = select(RestoreDrillRun).where(_run_scope(current_user)).order_by(desc(RestoreDrillRun.created_at)).limit(limit)
     if config_id:
         stmt = stmt.where(RestoreDrillRun.config_id == config_id)
     rows = (await db.execute(stmt)).scalars().all()
@@ -267,9 +171,10 @@ async def restore_drill_insights(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_role(UserRole.admin, UserRole.operator, UserRole.auditor)),
 ):
-    runs = (await db.execute(select(RestoreDrillRun))).scalars().all()
+    runs = (await db.execute(select(RestoreDrillRun).where(_run_scope(current_user)))).scalars().all()
     total = len(runs)
-    successful = sum(1 for r in runs if r.status == JobStatus.success)
+    successful = 0  # Legacy runs did not persist independently verified recovery evidence.
+    unverified = sum(1 for r in runs if r.status == JobStatus.success)
     failed = sum(1 for r in runs if r.status == JobStatus.failed)
     pending = sum(1 for r in runs if r.status in {JobStatus.pending, JobStatus.running})
     sla_ok = sum(1 for r in runs if r.within_sla is True)
@@ -286,12 +191,13 @@ async def restore_drill_insights(
     )
     latest = (
         await db.execute(
-            select(RestoreDrillRun).order_by(desc(RestoreDrillRun.created_at)).limit(20)
+            select(RestoreDrillRun).where(_run_scope(current_user)).order_by(desc(RestoreDrillRun.created_at)).limit(20)
         )
     ).scalars().all()
     return {
         "total_runs": total,
         "successful_runs": successful,
+        "unverified_legacy_successes": unverified,
         "failed_runs": failed,
         "in_progress_runs": pending,
         "sla_ok": sla_ok,
@@ -319,6 +225,7 @@ async def list_backup_configs_for_drills(
                 BackupConfig.last_run_at,
             )
             .join(Host, Host.id == BackupConfig.host_id)
+            .where(_host_scope(current_user))
             .order_by(BackupConfig.name.asc())
         )
     ).all()
