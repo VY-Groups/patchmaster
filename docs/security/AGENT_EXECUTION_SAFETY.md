@@ -252,3 +252,26 @@ changes the service, and does not permit an ordinary generation rollback.
 Privileged file restoration, enrollment-root rotation, Windows ACL-native
 installation and automated remote fleet rollout still require their own
 acceptance and controls.
+
+
+## Transactional PostgreSQL recovery drill candidate
+
+On a dedicated isolated POSIX recovery machine only, an independent
+PM_POSTGRES_DRILL_PUBLIC_KEY authorizes a one-time custom-format archive
+restore. scripts/run_postgres_recovery_drill.py accepts a signed permit,
+archive and private evidence directory. The permit body binds source and
+different target agent identities, execution ID, archive digest and size,
+pinned locally present postgres image digest, expected table count and
+validity window. The signing domain is
+PatchMaster/isolated-postgres-drill/v1 followed by NUL and canonical JSON.
+The worker rehashes private staged bytes before consuming a durable
+admission, then uses a disposable local container with no network, host
+mounts or published ports. pg_restore is single-transaction and exit-on-error.
+The report records observed table count, not application data correctness
+or independent recovery acceptance. The independent verifier must still
+test application integrity and issue separate accepted evidence. No
+production database connection or destination is accepted. Live container
+execution, VM restore, full-system restore and integrated controller
+drill dispatch remain pending. Mock VM backup success is now refused.
+Automatic pre-backup deletion is removed; retention must be separately
+verified before implementation.

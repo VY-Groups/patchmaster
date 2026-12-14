@@ -97,20 +97,8 @@ def backup_files(source_path, output_file):
 
 
 def backup_vm(vm_name, output_file):
-    _hub.logger.info(f"VM Backup requested for {vm_name}")
-    # Real implementation would interface with VBoxManage, virsh, or Hyper-V
-    # Here we mock it but add capability check
-
-    # Example: Check for VBoxManage
-    if shutil.which("VBoxManage"):
-        # cmd = ["VBoxManage", "snapshot", vm_name, "take", f"backup_{int(time.time())}"]
-        # run_cmd(cmd)
-        pass
-
-    with open(output_file, "w") as f:
-        f.write(f"VM Backup Metadata for {vm_name} at {datetime.now()}\n")
-        f.write("Status: Success (Mock)\n")
-    return output_file
+    """Never publish mock metadata as a verified VM backup."""
+    raise ValueError("Verified hypervisor backup adapter required")
 
 
 def backup_live(source_path, output_file):
@@ -149,6 +137,11 @@ def trigger_backup():
     allowed_types = ["database", "file", "vm", "live", "full_system"]
     if b_type not in allowed_types:
         return jsonify({"status": "error", "message": "Invalid backup type"}), 400
+    if b_type == "vm":
+        return jsonify({"status": "error", "message": "Verified hypervisor backup adapter required"}), 409
+    retention_count = data.get("retention_count", 5)
+    if type(retention_count) is not int or not 1 <= retention_count <= 10000:
+        return jsonify({"status": "error", "message": "Invalid retention count"}), 400
 
     source = data.get("source")
     dest = data.get("destination")
@@ -158,28 +151,6 @@ def trigger_backup():
     def run_backup_task(data, dest):
         started_at = time.time()
         try:
-            # Retention Policy
-            retention_count = data.get("retention_count", 5)
-            # Find old backups of SAME type and prefix
-            prefix = f"backup_{b_type}_"
-            backups = sorted(
-                [
-                    os.path.join(_hub.SNAPSHOT_DIR, f)
-                    for f in os.listdir(_hub.SNAPSHOT_DIR)
-                    if f.startswith(prefix)
-                ]
-            )
-            while len(backups) >= retention_count:
-                oldest = backups.pop(0)
-                try:
-                    if os.path.isdir(oldest):
-                        shutil.rmtree(oldest)
-                    else:
-                        os.remove(oldest)
-                    _hub.logger.info(f"Retention: Deleted old backup {oldest}")
-                except Exception as e:
-                    _hub.logger.error(f"Failed to delete old backup {oldest}: {e}")
-
             if b_type == "database":
                 backup_database(db_type, source, dest)
             elif b_type == "file":
@@ -216,6 +187,10 @@ def trigger_backup():
                     _hub.logger.error(f"Encryption failed: {out}")
                     raise Exception(f"Encryption failed: {out}")
 
+            if not os.path.exists(dest) or _hub._path_size_bytes(dest) <= 0:
+                raise ValueError("Backup output missing or empty")
+            # Never delete previous recovery points before a replacement is
+            # produced. Retention is a separate independently verified action.
             _hub.logger.info(f"Backup completed successfully: {dest}")
             _hub._report_backup_result(
                 log_id=log_id,
