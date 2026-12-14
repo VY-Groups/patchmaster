@@ -19,6 +19,10 @@ import os
 import json
 import secrets
 import logging
+import time
+from urllib.parse import urlsplit
+
+import jwt as pyjwt
 from datetime import timedelta
 from typing import Optional
 
@@ -53,7 +57,49 @@ except Exception:
 router = APIRouter(prefix="/api/auth/oidc", tags=["oidc-sso"])
 
 # In-memory state store (use Redis in HA deployments)
-_STATE_STORE: dict[str, str] = {}
+_STATE_STORE: dict[str, tuple[str, float]] = {}
+_STATE_TTL = 300
+_STATE_LIMIT = 4096
+_STATE_COOKIE = "pm_oidc_state"
+
+
+def _https_url(value: str) -> str:
+    parsed = urlsplit(value or "")
+    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+        raise HTTPException(503, "OIDC requires HTTPS provider endpoints")
+    return value
+
+
+def _verified_id_claims(id_token: str, jwks: dict, issuer: str, nonce: str) -> dict:
+    """Validate provider identity before any database access or role mapping."""
+    try:
+        header = pyjwt.get_unverified_header(id_token)
+        # RS256 is the supported initial profile; never accept the token's
+        # arbitrary algorithm choice or a key supplied by the token itself.
+        if header.get("alg") != "RS256" or not header.get("kid"):
+            raise ValueError("unsupported ID token header")
+        matches = [key for key in jwks.get("keys", [])
+                   if key.get("kid") == header["kid"] and key.get("kty") == "RSA"
+                   and key.get("use", "sig") == "sig"
+                   and key.get("alg", "RS256") == "RS256"]
+        if len(matches) != 1:
+            raise ValueError("untrusted ID token key")
+        key = pyjwt.PyJWK.from_dict(matches[0], algorithm="RS256").key
+        claims = pyjwt.decode(id_token, key, algorithms=["RS256"],
+                              audience=OIDC_CLIENT_ID, issuer=issuer,
+                              options={"require": ["exp", "iat", "iss", "aud", "sub", "nonce"]})
+        if not isinstance(claims.get("sub"), str) or not claims["sub"]:
+            raise ValueError("invalid subject")
+        if claims.get("nonce") != nonce:
+            raise ValueError("invalid nonce")
+        aud = claims["aud"]
+        if (isinstance(aud, list) and len(aud) > 1) or "azp" in claims:
+            if claims.get("azp") != OIDC_CLIENT_ID:
+                raise ValueError("invalid authorized party")
+        return claims
+    except (pyjwt.PyJWTError, ValueError, TypeError, KeyError, AttributeError):
+        raise HTTPException(401, "OIDC identity verification failed") from None
+
 
 
 def _get_oauth_client():
@@ -100,24 +146,33 @@ async def oidc_login(request: Request):
     if not all([OIDC_CLIENT_ID, OIDC_CLIENT_SECRET, OIDC_DISCOVERY_URL, OIDC_REDIRECT_URI]):
         raise HTTPException(503, "OIDC is not fully configured. Check server environment variables.")
 
-    client = _get_oauth_client()
-
     # Fetch OIDC discovery document to get authorization_endpoint
     import httpx
     async with httpx.AsyncClient(timeout=10) as http:
-        disc = await http.get(OIDC_DISCOVERY_URL)
+        disc = await http.get(_https_url(OIDC_DISCOVERY_URL))
         disc.raise_for_status()
         disc_data = disc.json()
 
-    auth_endpoint = disc_data.get("authorization_endpoint")
-    if not auth_endpoint:
-        raise HTTPException(503, "OIDC discovery document missing authorization_endpoint")
+    auth_endpoint = _https_url(disc_data.get("authorization_endpoint", ""))
+    _https_url(disc_data.get("issuer", ""))
+    _https_url(OIDC_REDIRECT_URI)
 
+    now = time.monotonic()
+    for old_state, (_, expiry) in list(_STATE_STORE.items()):
+        if expiry <= now:
+            del _STATE_STORE[old_state]
+    if len(_STATE_STORE) >= _STATE_LIMIT:
+        raise HTTPException(503, "OIDC login capacity exceeded")
     state = secrets.token_urlsafe(32)
-    _STATE_STORE[state] = "pending"  # simple CSRF guard
-
-    uri, _ = client.create_authorization_url(auth_endpoint, state=state)
-    return RedirectResponse(uri)
+    nonce = secrets.token_urlsafe(32)
+    async with _get_oauth_client() as client:
+        uri, _ = client.create_authorization_url(auth_endpoint, state=state, nonce=nonce)
+    _STATE_STORE[state] = (nonce, now + _STATE_TTL)
+    response = RedirectResponse(uri)
+    response.set_cookie(_STATE_COOKIE, state, max_age=_STATE_TTL,
+                        secure=True, httponly=True, samesite="lax",
+                        path="/api/auth/oidc")
+    return response
 
 
 @router.get("/callback")
@@ -126,66 +181,60 @@ async def oidc_callback(request: Request, code: str, state: str):
     if not OIDC_ENABLED:
         raise HTTPException(404, "OIDC SSO is not enabled on this server.")
 
-    if state not in _STATE_STORE:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Invalid or expired OIDC state parameter (CSRF protection)")
-    del _STATE_STORE[state]
-
-    client = _get_oauth_client()
+    browser_state = request.cookies.get(_STATE_COOKIE, "")
+    if not browser_state or not secrets.compare_digest(browser_state, state):
+        raise HTTPException(400, "Invalid OIDC browser state")
+    pending = _STATE_STORE.pop(state, None)
+    if pending is None or pending[1] <= time.monotonic():
+        raise HTTPException(400, "Invalid or expired OIDC state")
+    nonce = pending[0]
 
     import httpx
     async with httpx.AsyncClient(timeout=15) as http:
-        # Fetch discovery doc again for token_endpoint and userinfo_endpoint
-        disc = await http.get(OIDC_DISCOVERY_URL)
+        disc = await http.get(_https_url(OIDC_DISCOVERY_URL))
         disc.raise_for_status()
         disc_data = disc.json()
-
-    token_endpoint = disc_data.get("token_endpoint")
-    userinfo_endpoint = disc_data.get("userinfo_endpoint")
-
-    if not token_endpoint:
-        raise HTTPException(503, "OIDC discovery missing token_endpoint")
-
-    # Exchange code for tokens
-    try:
-        token_resp = await client.fetch_token(
-            token_endpoint,
-            code=code,
-            redirect_uri=OIDC_REDIRECT_URI,
-        )
-    except Exception as e:
-        logger.error("OIDC token exchange failed: %s", e)
-        raise HTTPException(502, f"OIDC token exchange failed: {e}")
-
-    # Fetch user info
-    claims = {}
-    if userinfo_endpoint:
+        issuer = _https_url(disc_data.get("issuer", ""))
+        token_endpoint = _https_url(disc_data.get("token_endpoint", ""))
+        jwks_uri = _https_url(disc_data.get("jwks_uri", ""))
         try:
-            async with httpx.AsyncClient(timeout=10) as uhttp:
-                ur = await uhttp.get(
-                    userinfo_endpoint,
-                    headers={"Authorization": f"Bearer {token_resp.get('access_token', '')}"}
-                )
-                if ur.status_code == 200:
-                    claims = ur.json()
-        except Exception as e:
-            logger.warning("OIDC userinfo fetch failed: %s", e)
+            async with _get_oauth_client() as client:
+                token_resp = await client.fetch_token(token_endpoint, code=code,
+                                                      redirect_uri=_https_url(OIDC_REDIRECT_URI))
+            keys = await http.get(jwks_uri)
+            keys.raise_for_status()
+        except Exception:
+            logger.warning("OIDC token exchange or key retrieval failed")
+            raise HTTPException(502, "OIDC provider request failed") from None
 
-    # Try to decode id_token for claims if userinfo is empty
-    if not claims:
-        id_token = token_resp.get("id_token", "")
-        if id_token:
-            import jwt as pyjwt
-            try:
-                claims = pyjwt.decode(id_token, options={"verify_signature": False})
-            except Exception:
-                pass
+        claims = _verified_id_claims(token_resp.get("id_token", ""), keys.json(),
+                                     issuer, nonce)
+        # A userinfo response may supply profile fields missing from the
+        # signed ID token, but must identify the same authenticated subject.
+        if not claims.get("email") or claims.get("email_verified") is not True:
+            endpoint = disc_data.get("userinfo_endpoint")
+            access = token_resp.get("access_token")
+            if endpoint and access:
+                try:
+                    ur = await http.get(_https_url(endpoint),
+                                       headers={"Authorization": f"Bearer {access}"})
+                    ur.raise_for_status()
+                    profile = ur.json()
+                    if profile.get("sub") != claims["sub"]:
+                        raise HTTPException(401, "OIDC userinfo subject mismatch")
+                    if profile.get("email_verified") is True:
+                        claims["email"] = profile.get("email")
+                        claims["email_verified"] = True
+                except HTTPException:
+                    raise
+                except Exception:
+                    logger.warning("OIDC profile lookup failed")
 
-    email = claims.get("email") or claims.get("upn") or claims.get("preferred_username") or ""
+    email = claims.get("email")
+    if not isinstance(email, str) or not email.strip() or claims.get("email_verified") is not True:
+        raise HTTPException(401, "OIDC verified email required")
     given_name = claims.get("given_name") or claims.get("name") or ""
-    sub = claims.get("sub") or email
-
-    if not email and not sub:
-        raise HTTPException(400, "OIDC provider did not return email or subject claim")
+    sub = claims["sub"]
 
     # Map to Patch-SecOps Solution role
     pm_role = _map_role(claims)
@@ -236,7 +285,9 @@ async def oidc_callback(request: Request, code: str, state: str):
     # Redirect to frontend with token in URL fragment (client reads it then clears URL)
     frontend_url = OIDC_FRONTEND_REDIRECT or "/"
     redirect_url = f"{frontend_url}#sso_token={access_token}&refresh={raw_refresh}"
-    return RedirectResponse(redirect_url)
+    response = RedirectResponse(redirect_url)
+    response.delete_cookie(_STATE_COOKIE, path="/api/auth/oidc", secure=True, httponly=True, samesite="lax")
+    return response
 
 
 @router.get("/config")

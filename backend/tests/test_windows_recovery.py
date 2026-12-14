@@ -6,8 +6,8 @@ from types import SimpleNamespace
 
 _AGENT_PATH = Path(__file__).resolve().parents[2] / "agent" / "agent.py"
 _SPEC = importlib.util.spec_from_file_location("patchmaster_agent_module", _AGENT_PATH)
+assert _SPEC is not None and _SPEC.loader is not None
 agent = importlib.util.module_from_spec(_SPEC)
-assert _SPEC.loader is not None
 _SPEC.loader.exec_module(agent)
 
 

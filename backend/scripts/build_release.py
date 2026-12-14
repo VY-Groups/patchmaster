@@ -48,7 +48,7 @@ def _get_env_or_generate(env_var: str) -> str:
     return secrets.token_hex(32)
 
 
-def _get_license_value_from_env_files(env_key: str) -> str:
+def _get_license_value_from_env_files(env_key: str) -> str | None:
     """Try to get value from .env files."""
     project_root = Path(PROJECT_ROOT)
     env_file = project_root / ".env"

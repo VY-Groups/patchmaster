@@ -104,7 +104,7 @@ async def repo_stats(user=Depends(get_current_user)):
     def _scan(path: str):
         total = 0
         count = 0
-        by_ext = {}
+        by_ext: dict[str, dict[str, int]] = {}
         for fname in os.listdir(path):
             fpath = os.path.join(path, fname)
             if not os.path.isfile(fpath):

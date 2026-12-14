@@ -85,3 +85,32 @@ def test_vault_host_scope_and_expiry():
         row.expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
         assert await v.retrieve_for_host(session, 1, "ssh_password", host) is None
     _run(main())
+
+
+def test_agentless_helper_resolves_only_selected_vault_credential(monkeypatch):
+    import json
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock
+    import agentless
+
+    async def main():
+        host = SimpleNamespace(id=7, tenant_id=1, os="Ubuntu")
+        session = AsyncMock()
+        secret = json.dumps({"username": "test-user", "password": "test-secret"})
+        retrieve = AsyncMock(return_value=secret)
+        monkeypatch.setattr(CredentialVault, "retrieve_for_host", retrieve)
+        conn = MagicMock()
+        conn.connect = AsyncMock(return_value=True)
+        conn.run = AsyncMock(return_value=SimpleNamespace(stdout="packages", ok=True))
+        conn.close = AsyncMock()
+        factory = MagicMock(return_value=conn)
+        monkeypatch.setattr(agentless, "connector_for", factory)
+        result = await agentless.inventory(host, session=session, credential_id=4)
+        assert result == {"transport": "ssh", "output": "packages", "ok": True}
+        retrieve.assert_awaited_once_with(session, 4, "ssh_password", host)
+        assert factory.call_args.kwargs["credentials"] == json.loads(secret)
+        retrieve.return_value = None
+        with pytest.raises(ValueError, match="unavailable"):
+            await agentless.inventory(host, session=session, credential_id=4)
+        assert factory.call_count == 1
+    _run(main())
