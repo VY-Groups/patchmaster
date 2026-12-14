@@ -34,22 +34,21 @@ async def evaluate_gates(defns: Iterable[GateDefinition], ctx: dict) -> list[Gat
 
 def decide(results: Iterable[GateResult], defns: Iterable[GateDefinition],
            on_failure: str = "hold") -> GateDecision:
+    # Match each result to its definition in evaluation order. A missing,
+    # duplicate or misplaced result must not satisfy a different gate.
     defns_list = list(defns)
     results_list = list(results)
-    # map type -> severity
-    sev = {}
-    for d in defns_list:
-        sev[d.type] = d.severity
-    failed_req = []
-    failed_adv = []
-    for r in results_list:
-        st = r.status
-        if st in ("passed", "overridden", "skipped"):
-            continue
-        if sev.get(r.gate_type, "required") == "advisory":
-            failed_adv.append(r.gate_type)
-        else:
-            failed_req.append(r.gate_type)
+    failed_req: list[str] = []
+    failed_adv: list[str] = []
+    for index, definition in enumerate(defns_list):
+        result = results_list[index] if index < len(results_list) else None
+        passed = (result is not None and result.gate_type == definition.type
+                  and result.status == "passed")
+        if not passed:
+            failures = failed_adv if definition.severity == "advisory" else failed_req
+            failures.append(definition.type)
+    if len(results_list) > len(defns_list):
+        failed_req.append("unexpected_gate_result")
     if failed_req:
         outcome = "rollback" if on_failure == "rollback" else "hold"
         return GateDecision(outcome=outcome, reason="required_gate_failed",
