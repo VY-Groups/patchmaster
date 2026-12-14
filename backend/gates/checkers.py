@@ -58,7 +58,7 @@ async def _host_reachable(defn: GateDefinition, ctx: dict) -> GateResult:
     bad = []
     obs = []
     for h in hosts:
-        online = bool(_host_attr(h, "is_online", False))
+        online = _host_attr(h, "is_online", False) is True
         obs.append({"id": _host_attr(h, "id"), "online": online})
         if not online:
             bad.append(_host_attr(h, "id"))
@@ -70,6 +70,8 @@ async def _host_reachable(defn: GateDefinition, ctx: dict) -> GateResult:
 
 async def _heartbeat_alive(defn: GateDefinition, ctx: dict) -> GateResult:
     max_age = int(_param(defn, ctx, "max_age_seconds", 300))
+    if max_age <= 0:
+        return _make_result(defn, GateStatus.failed.value, {}, "invalid_heartbeat_threshold")
     hosts = _hosts(ctx)
     bad = []
     obs = []
@@ -88,7 +90,7 @@ async def _heartbeat_alive(defn: GateDefinition, ctx: dict) -> GateResult:
                 age = int((now - hb).total_seconds())
             except Exception:
                 age = 10**9
-        ok = age <= max_age
+        ok = 0 <= age <= max_age
         obs.append({"id": _host_attr(h, "id"), "age_seconds": age, "ok": ok})
         if not ok:
             bad.append(_host_attr(h, "id"))
@@ -136,7 +138,7 @@ async def _service_health(defn: GateDefinition, ctx: dict) -> GateResult:
     bad = []
     obs = []
     for h in hosts:
-        healthy = bool(_host_attr(h, "services_healthy", True))
+        healthy = _host_attr(h, "services_healthy", None) is True
         obs.append({"id": _host_attr(h, "id"), "healthy": healthy})
         if not healthy:
             bad.append(_host_attr(h, "id"))
@@ -151,7 +153,7 @@ async def _drift_clean(defn: GateDefinition, ctx: dict) -> GateResult:
     bad = []
     obs = []
     for h in hosts:
-        status = str(_host_attr(h, "drift_status", "clean") or "clean")
+        status = str(_host_attr(h, "drift_status", "unknown") or "unknown")
         ok = status == "clean"
         obs.append({"id": _host_attr(h, "id"), "drift_status": status, "ok": ok})
         if not ok:
@@ -172,9 +174,8 @@ async def _maintenance_window(defn: GateDefinition, ctx: dict) -> GateResult:
     # merge defn parameters into maintenance config
     for k, v in (defn.parameters or {}).items():
         maintenance.setdefault(k, v)
-    if not maintenance.get("require_window", False) and not defn.parameters.get("require_window"):
-        # default: no window required -> pass
-        pass
+    if defn.parameters.get("require_window") is True:
+        maintenance["require_window"] = True
     # reuse ring_rollout helper
     try:
         import api.ring_rollout as rr
@@ -200,7 +201,9 @@ async def _maintenance_window(defn: GateDefinition, ctx: dict) -> GateResult:
         return _make_result(defn, GateStatus.passed.value,
                             {"allowed": len(allowed), "filtered": filtered, "state": state}, "ok")
 
-    # No session/windows: pass if no blocking window declared
+    # No data is not proof of an active required maintenance window.
+    if maintenance.get("require_window"):
+        return _make_result(defn, GateStatus.failed.value, {}, "maintenance_window_unverified")
     return _make_result(defn, GateStatus.passed.value, {"hosts": len(hosts)}, "no window enforcement")
 
 
@@ -212,7 +215,7 @@ async def _restore_drill(defn: GateDefinition, ctx: dict) -> GateResult:
         drill = rs.get("restore_drill") if isinstance(rs, dict) else None
     passed = False
     if isinstance(drill, dict):
-        passed = bool(drill.get("passed", False))
+        passed = drill.get("passed") is True
     elif isinstance(drill, bool):
         passed = drill
     if not passed:
@@ -247,7 +250,7 @@ async def _approval_granted(defn: GateDefinition, ctx: dict) -> GateResult:
         rs = ctx.get("run_summary") or {}
         if isinstance(rs, dict):
             approval = rs.get("approval_granted", rs.get("approved", False))
-    if not bool(approval):
+    if approval is not True:
         return _make_result(defn, GateStatus.failed.value, {"approval": approval}, "approval_not_granted")
     return _make_result(defn, GateStatus.passed.value, {"approval": approval}, "ok")
 
@@ -255,7 +258,7 @@ async def _approval_granted(defn: GateDefinition, ctx: dict) -> GateResult:
 async def _custom_probe(defn: GateDefinition, ctx: dict) -> GateResult:
     # context may carry a pre-computed result
     if "probe_result" in ctx:
-        ok = bool(ctx.get("probe_result"))
+        ok = ctx.get("probe_result") is True
         return _make_result(defn, GateStatus.passed.value if ok else GateStatus.failed.value,
                             {"probe_result": ok},
                             "ok" if ok else "probe_failed")
@@ -263,27 +266,18 @@ async def _custom_probe(defn: GateDefinition, ctx: dict) -> GateResult:
     if isinstance(results, dict):
         name = (defn.parameters or {}).get("name")
         if name is not None and name in results:
-            ok = bool(results[name])
+            ok = results[name] is True
             return _make_result(defn, GateStatus.passed.value if ok else GateStatus.failed.value,
                                 {"probe_result": ok}, "ok" if ok else "probe_failed")
         if results:
-            ok = all(bool(v) for v in results.values())
+            ok = all(v is True for v in results.values())
             return _make_result(defn, GateStatus.passed.value if ok else GateStatus.failed.value,
                                 {"probe_results": results}, "ok" if ok else "probe_failed")
-    # try HTTP probe if url provided
-    url = (defn.parameters or {}).get("url") or (defn.parameters or {}).get("http_url")
-    if url:
-        try:
-            import httpx
-            timeout = int((defn.parameters or {}).get("timeout_seconds", 5))
-            async with httpx.AsyncClient(timeout=timeout) as client:
-                r = await client.get(url)
-                ok = r.status_code < 400
-                return _make_result(defn, GateStatus.passed.value if ok else GateStatus.failed.value,
-                                    {"url": url, "status_code": r.status_code},
-                                    "ok" if ok else f"http_{r.status_code}")
-        except Exception as e:
-            return _make_result(defn, GateStatus.failed.value, {"url": url}, f"probe_error: {e}")
+    # A policy-supplied URL is not a trusted controller target. Require an
+    # independently collected probe result until an allowlisted probe service
+    # exists; never make arbitrary outbound requests from rollout policy.
+    if (defn.parameters or {}).get("url") or (defn.parameters or {}).get("http_url"):
+        return _make_result(defn, GateStatus.failed.value, {}, "trusted_probe_result_required")
     # no way to execute -> fail closed
     return _make_result(defn, GateStatus.failed.value, {"probe_results": results},
                         "probe_not_executed")
@@ -308,6 +302,10 @@ async def check_gate(defn: GateDefinition, ctx: dict) -> GateResult:
     checker = GATE_CHECKERS.get(defn.type)
     if checker is None:
         return _make_result(defn, GateStatus.failed.value, {}, f"unknown_gate_type: {defn.type}")
+    host_gates = {"host_reachable", "heartbeat_alive", "disk_space", "snapshot_present",
+                  "service_health", "drift_clean", "restore_capable", "maintenance_window"}
+    if defn.type in host_gates and not _hosts(ctx or {}):
+        return _make_result(defn, GateStatus.failed.value, {}, "no_hosts_to_verify")
     try:
         return await checker(defn, ctx or {})
     except Exception as exc:  # pragma: no cover - defensive

@@ -300,3 +300,45 @@ def test_required_gate_missing_skipped_and_duplicate_fail_closed():
     assert decide([GateResult(gate_type="wrong", status="passed")], definitions).outcome == "hold"
     passed = GateResult(gate_type="disk_space", status="passed")
     assert decide([passed, passed, passed], definitions).outcome == "hold"
+
+
+@pytest.mark.parametrize("gate", ["host_reachable", "heartbeat_alive", "disk_space", "snapshot_present",
+                                  "service_health", "drift_clean", "restore_capable", "maintenance_window"])
+def test_missing_hosts_never_prove_gate_success(gate):
+    assert _run(check_gate(GateDefinition(type=gate), {"hosts": []})).status == "failed"
+
+
+def test_missing_health_and_drift_data_refused():
+    host = SimpleNamespace(id=1)
+    for gate in ("service_health", "drift_clean"):
+        assert _run(check_gate(GateDefinition(type=gate), {"hosts": [host]})).status == "failed"
+
+
+def test_required_maintenance_without_data_refused():
+    g = GateDefinition(type="maintenance_window", parameters={"require_window": True})
+    assert _run(check_gate(g, {"hosts": [_host()]})).status == "failed"
+
+
+@pytest.mark.parametrize("config", [
+    {"gates": []}, {"gates": {"pre": {}}}, {"gates": {"pre": [None]}},
+    {"gates": {"pre": [{"type": "typo"}]}},
+    {"gates": {"pre": [{"type": "disk_space", "severity": "optional"}]}},
+    {"gates": {"pre": [{"type": "disk_space", "timeout_seconds": 0}]}},
+])
+def test_invalid_gate_configuration_not_discarded(config):
+    with pytest.raises(ValueError):
+        parse_gates(config)
+
+
+def test_string_false_never_counts_as_approval_or_probe():
+    for gate, key in (("approval_granted", "approval"), ("custom_probe", "probe_result")):
+        assert _run(check_gate(GateDefinition(type=gate), {key: "false"})).status == "failed"
+
+
+def test_untrusted_probe_url_never_contacts_network(monkeypatch):
+    import httpx
+    def blocked(*args, **kwargs):
+        pytest.fail("gate must not initiate arbitrary outbound request")
+    monkeypatch.setattr(httpx, "AsyncClient", blocked)
+    definition = GateDefinition(type="custom_probe", parameters={"url": "https://example.test/"})
+    assert _run(check_gate(definition, {})).reason == "trusted_probe_result_required"

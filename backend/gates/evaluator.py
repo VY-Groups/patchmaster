@@ -10,25 +10,44 @@ from gates.checkers import check_gate, GATE_CHECKERS
 
 
 def parse_gates(obj: Any, phase: str = "pre", ring: Any = None) -> list[GateDefinition]:
-    """Extract GateDefinitions for a phase from rollout_config (+ optional ring override)."""
-    cfg = obj if isinstance(obj, dict) else {}
-    gates_cfg = cfg.get("gates") if isinstance(cfg.get("gates"), dict) else {}
-    global_phase = gates_cfg.get(phase) if isinstance(gates_cfg, dict) else None
-    ring_phase = None
-    if isinstance(ring, dict):
-        rg = ring.get("gates")
-        if isinstance(rg, dict):
-            ring_phase = rg.get(phase)
-    chosen = ring_phase if ring_phase is not None else global_phase
+    """Do not silently discard malformed safety policy."""
+    if phase not in {"pre", "post"} or not isinstance(obj, dict):
+        raise ValueError("invalid gate configuration")
+    global_cfg = obj.get("gates", {})
+    if not isinstance(global_cfg, dict):
+        raise ValueError("invalid global gates")
+    local_cfg = {} if ring is None else ring.get("gates", {}) if isinstance(ring, dict) else None
+    if not isinstance(local_cfg, dict):
+        raise ValueError("invalid ring gates")
+    chosen = local_cfg.get(phase, global_cfg.get(phase, []))
     if not isinstance(chosen, list):
-        return []
-    return [GateDefinition.from_dict(d) for d in chosen if isinstance(d, dict)]
+        raise ValueError("gate phase must be a list")
+    definitions = []
+    for entry in chosen:
+        if not isinstance(entry, dict) or entry.get("type") not in GATE_CHECKERS:
+            raise ValueError("unknown or malformed gate definition")
+        if entry.get("severity", "required") not in {"required", "advisory"}:
+            raise ValueError("invalid gate severity")
+        if not isinstance(entry.get("parameters", {}), dict):
+            raise ValueError("invalid gate parameters")
+        timeout = entry.get("timeout_seconds", 60)
+        retries = entry.get("retry_count", 0)
+        if type(timeout) is not int or not 1 <= timeout <= 300:
+            raise ValueError("invalid gate timeout")
+        if type(retries) is not int or not 0 <= retries <= 3:
+            raise ValueError("invalid gate retry count")
+        definitions.append(GateDefinition.from_dict(entry))
+    return definitions
 
 
 async def evaluate_gates(defns: Iterable[GateDefinition], ctx: dict) -> list[GateResult]:
     results: list[GateResult] = []
     for d in defns:
-        results.append(await check_gate(d, ctx or {}))
+        try:
+            result = await asyncio.wait_for(check_gate(d, ctx or {}), timeout=d.timeout_seconds)
+        except asyncio.TimeoutError:
+            result = GateResult(gate_type=d.type, status="failed", reason="gate_timeout")
+        results.append(result)
     return results
 
 

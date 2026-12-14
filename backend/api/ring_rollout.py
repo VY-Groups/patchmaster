@@ -279,23 +279,20 @@ async def _maintenance_gate_for_hosts(session, hosts: list, guardrails: dict[str
     for host in hosts:
         host_group_ids = {g.id for g in (host.groups or [])}
         host_allowed = False
-        applicable_blocking_window_found = False
         for window in windows:
             applies_hosts = set(window.applies_to_hosts or [])
             applies_groups = set(window.applies_to_groups or [])
             applies = (not applies_hosts and not applies_groups) or (host.id in applies_hosts) or bool(host_group_ids.intersection(applies_groups))
             if not applies:
                 continue
-            applicable_blocking_window_found = True
             if _is_within_window(now_utc, window.day_of_week or [], int(window.start_hour or 0), int(window.end_hour or 0)):
                 host_allowed = True
                 break
         if host_allowed:
             allowed.append(host)
-        elif applicable_blocking_window_found:
-            blocked += 1
         else:
-            allowed.append(host)
+            # A required window must actually apply to this host.
+            blocked += 1
     return allowed, {"enabled": True, "filtered": blocked}
 
 
@@ -306,13 +303,19 @@ async def _rollback_threshold_violation(session: AsyncSession, previous_ring: di
         return False, {"enabled": False}
     try:
         threshold = float(max_failed_percent)
-    except Exception:
-        return False, {"enabled": False}
+    except (TypeError, ValueError):
+        return True, {"enabled": True, "reason": "invalid_rollback_threshold"}
+    if not math.isfinite(threshold) or not 0 <= threshold <= 100:
+        return True, {"enabled": True, "reason": "invalid_rollback_threshold"}
     job_ids = list(previous_ring.get("job_ids") or [])
-    if not job_ids:
-        return False, {"enabled": True, "threshold": threshold, "failed_percent": 0.0, "job_count": 0}
+    if not job_ids or len(set(job_ids)) != len(job_ids):
+        return True, {"enabled": True, "reason": "missing_or_duplicate_previous_jobs"}
     rows = (await session.execute(select(PatchJob).where(PatchJob.id.in_(job_ids)))).scalars().all()
+    if {row.id for row in rows} != set(job_ids):
+        return True, {"enabled": True, "reason": "missing_previous_job_results"}
     fail_statuses = {JobStatus.failed, JobStatus.cancelled, JobStatus.aborted, JobStatus.rolled_back}
+    if any(row.status != JobStatus.success and row.status not in fail_statuses for row in rows):
+        return True, {"enabled": True, "reason": "previous_jobs_not_terminal"}
     failed = sum(1 for row in rows if row.status in fail_statuses)
     total = len(rows)
     failed_percent = (failed / total * 100.0) if total > 0 else 0.0
@@ -342,12 +345,8 @@ async def _resolve_ring_hosts(session: AsyncSession, policy: RingRolloutPolicy, 
         stmt = stmt.where(Host.groups.any(HostGroup.id.in_(group_ids)))
     rows = (await session.execute(stmt.order_by(Host.id.asc()))).scalars().all()
     if family and family != "any":
-        try:
-            from api.register_v2 import _detect_os_family
-        except Exception:
-            _detect_os_family = None
-        if _detect_os_family is not None:
-            rows = [r for r in rows if _detect_os_family(getattr(r, "os", "") or "") == family]
+        from api.register_v2 import _detect_os_family
+        rows = [r for r in rows if _detect_os_family(getattr(r, "os", "") or "") == family]
     return list(rows)
 
 
@@ -437,7 +436,7 @@ async def _execute_rollout_run(run_id: int) -> dict[str, Any]:
                     await session.commit()
                     return {"status": "awaiting_approval", "run_id": run_id, "ring_index": idx}
 
-                if idx > 0 and rings_data:
+                if not run.dry_run and idx > 0 and rings_data:
                     violated, rollback_state = await _rollback_threshold_violation(session, rings_data[-1], guardrails)
                     if violated:
                         run.status = RingRolloutStatus.failed
