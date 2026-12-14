@@ -1,6 +1,7 @@
 """Backend proxy API — forwards commands from UI to agent machines."""
 
 import httpx
+import ipaddress
 import os
 import re
 import tempfile
@@ -81,16 +82,15 @@ def _agent_auth_headers(host: "Host | None" = None) -> dict:
     return {}
 
 
-# IPv4 and IPv6 pattern - supports both formats
-_IPV4_PATTERN = re.compile(r"^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$")
-_IPV6_PATTERN = re.compile(
-    r"^([0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}$|^::1$|^(([0-9a-fA-F]{1,4}:){0,6}[0-9a-fA-F]{1,4})?::([0-9a-fA-F]{1,4}:){0,6}[0-9a-fA-F]{1,4}$|^([0-9a-fA-F]{1,4}:){1,7}:$"
-)
-
-
 def _is_valid_ip(ip: str) -> bool:
-    """Check if string is a valid IPv4 or IPv6 address."""
-    return bool(_IPV4_PATTERN.match(ip) or _IPV6_PATTERN.match(ip))
+    """Accept only a literal IP address; no scope identifiers or hostnames."""
+    if not isinstance(ip, str) or "%" in ip:
+        return False
+    try:
+        ipaddress.ip_address(ip)
+        return True
+    except ValueError:
+        return False
 
 
 async def _validate_host_ip(ip: str, db: AsyncSession):
@@ -103,11 +103,15 @@ async def _validate_host_ip(ip: str, db: AsyncSession):
 
 
 def _agent_url(ip: str, path: str) -> str:
-    return f"http://{ip}:{AGENT_PORT}{path}"
+    return _agent_url_with_port(ip, AGENT_PORT, path)
 
 
 def _agent_url_with_port(ip: str, port: int, path: str) -> str:
-    return f"http://{ip}:{port}{path}"
+    if not _is_valid_ip(ip) or not 1 <= port <= 65535:
+        raise HTTPException(400, "Invalid agent address or port")
+    address = ipaddress.ip_address(ip)
+    authority = f"[{address}]" if address.version == 6 else str(address)
+    return f"http://{authority}:{port}{path}"
 
 
 def _windows_candidate_ports() -> list[int]:
@@ -197,11 +201,11 @@ async def _get(ip: str, path: str, db: AsyncSession, host: "Host | None" = None)
         host = result.scalars().first()
     urls = await _candidate_agent_urls(ip, path, db)
     last_error = None
-    async with httpx.AsyncClient(timeout=TIMEOUT) as c:
+    async with httpx.AsyncClient(timeout=TIMEOUT, follow_redirects=False, trust_env=False) as c:
         for url in urls:
             try:
                 r = await c.get(url, headers=_agent_auth_headers(host))
-                if r.status_code >= 400:
+                if not 200 <= r.status_code < 300:
                     last_error = f"{url} status={r.status_code}"
                     continue
                 return r.json()
@@ -220,13 +224,13 @@ async def _get_stream(ip: str, path: str, db: AsyncSession, host: "Host | None" 
         host = result.scalars().first()
     urls = await _candidate_agent_urls(ip, path, db)
     last_error = None
-    async with httpx.AsyncClient(timeout=None) as c:
+    async with httpx.AsyncClient(timeout=None, follow_redirects=False, trust_env=False) as c:
         for url in urls:
             try:
                 r = await c.get(
-                    url, follow_redirects=True, headers=_agent_auth_headers(host)
+                    url, follow_redirects=False, headers=_agent_auth_headers(host)
                 )
-                if r.status_code >= 400:
+                if not 200 <= r.status_code < 300:
                     last_error = f"{url} status={r.status_code}"
                     continue
                 headers = {}
@@ -262,13 +266,13 @@ async def _post(
         host = result.scalars().first()
     urls = await _candidate_agent_urls(ip, path, db)
     last_error = None
-    async with httpx.AsyncClient(timeout=120.0) as c:
+    async with httpx.AsyncClient(timeout=120.0, follow_redirects=False, trust_env=False) as c:
         for url in urls:
             try:
                 r = await c.post(
                     url, json=json_body or {}, headers=_agent_auth_headers(host)
                 )
-                if r.status_code >= 400:
+                if not 200 <= r.status_code < 300:
                     last_error = f"{url} status={r.status_code}"
                     continue
                 return r.json()
@@ -287,7 +291,7 @@ async def reboot_host(
     user: User = Depends(require_role(UserRole.admin, UserRole.operator)),
 ):
     await _validate_host_ip(host_ip, db)
-    return await _post(host_ip, "/system/reboot", {})
+    return await _post(host_ip, "/system/reboot", {}, db=db)
 
 
 @router.post("/{host_ip}/system/shutdown")
@@ -297,7 +301,7 @@ async def shutdown_host(
     user: User = Depends(require_role(UserRole.admin, UserRole.operator)),
 ):
     await _validate_host_ip(host_ip, db)
-    return await _post(host_ip, "/system/shutdown", {})
+    return await _post(host_ip, "/system/shutdown", {}, db=db)
 
 
 @router.post("/{host_ip}/software/manage")
@@ -308,7 +312,7 @@ async def software_manage(
     user: User = Depends(require_role(UserRole.admin, UserRole.operator)),
 ):
     await _validate_host_ip(host_ip, db)
-    return await _post(host_ip, "/software/manage", body)
+    return await _post(host_ip, "/software/manage", body, db=db)
 
 
 @router.get("/{host_ip}/software/queue")
@@ -456,7 +460,7 @@ async def proxy_snap_restore_upload(
         upload_host_result = await db.execute(select(Host).where(Host.ip == host_ip))
         upload_host = upload_host_result.scalar_one_or_none()
         urls = await _candidate_agent_urls(host_ip, "/snapshot/restore_upload", db)
-        async with httpx.AsyncClient(timeout=TIMEOUT) as c:
+        async with httpx.AsyncClient(timeout=TIMEOUT, follow_redirects=False, trust_env=False) as c:
             files = {
                 "file": (
                     file.filename,
@@ -475,7 +479,7 @@ async def proxy_snap_restore_upload(
                     data=data,
                     headers=_agent_auth_headers(upload_host),
                 )
-                if r.status_code < 400:
+                if 200 <= r.status_code < 300:
                     return r.json()
                 last_error = f"{url} status={r.status_code}"
             raise HTTPException(
@@ -504,7 +508,7 @@ async def proxy_snap_list_by_host(
 ):
     _host, url = await _agent_url_for_host_id(host_id, "/snapshot/list", db)
     try:
-        async with httpx.AsyncClient(timeout=TIMEOUT) as c:
+        async with httpx.AsyncClient(timeout=TIMEOUT, follow_redirects=False, trust_env=False) as c:
             r = await c.get(url, headers=_agent_auth_headers(_host))
             return r.json()
     except Exception as e:
@@ -521,7 +525,7 @@ async def proxy_snap_create_by_host(
     host, url = await _agent_url_for_host_id(host_id, "/snapshot/create", db)
     payload = _enrich_snapshot_body_for_windows(host, body)
     try:
-        async with httpx.AsyncClient(timeout=120.0) as c:
+        async with httpx.AsyncClient(timeout=120.0, follow_redirects=False, trust_env=False) as c:
             r = await c.post(url, json=payload, headers=_agent_auth_headers(host))
             return r.json()
     except Exception as e:
@@ -538,7 +542,7 @@ async def proxy_snap_precheck_by_host(
     host, url = await _agent_url_for_host_id(host_id, "/snapshot/precheck", db)
     payload = _enrich_snapshot_body_for_windows(host, body)
     try:
-        async with httpx.AsyncClient(timeout=45.0) as c:
+        async with httpx.AsyncClient(timeout=45.0, follow_redirects=False, trust_env=False) as c:
             r = await c.post(url, json=payload, headers=_agent_auth_headers(host))
             return r.json()
     except Exception as e:
@@ -554,7 +558,7 @@ async def proxy_snap_rollback_by_host(
 ):
     _host, url = await _agent_url_for_host_id(host_id, "/snapshot/rollback", db)
     try:
-        async with httpx.AsyncClient(timeout=120.0) as c:
+        async with httpx.AsyncClient(timeout=120.0, follow_redirects=False, trust_env=False) as c:
             r = await c.post(url, json=body or {}, headers=_agent_auth_headers(_host))
             return r.json()
     except Exception as e:
@@ -570,7 +574,7 @@ async def proxy_snap_delete_by_host(
 ):
     _host, url = await _agent_url_for_host_id(host_id, "/snapshot/delete", db)
     try:
-        async with httpx.AsyncClient(timeout=120.0) as c:
+        async with httpx.AsyncClient(timeout=120.0, follow_redirects=False, trust_env=False) as c:
             r = await c.post(url, json=body or {}, headers=_agent_auth_headers(_host))
             return r.json()
     except Exception as e:
@@ -587,14 +591,14 @@ async def proxy_snap_archive_by_host(
     _host, base_url = await _agent_url_for_host_id(host_id, "/snapshot/archive/", db)
     safe_name = name.replace("..", "").replace("/", "")
     try:
-        async with httpx.AsyncClient(timeout=None) as c:
+        async with httpx.AsyncClient(timeout=None, follow_redirects=False, trust_env=False) as c:
             r = await c.get(
                 f"{base_url}{safe_name}",
-                follow_redirects=True,
+                follow_redirects=False,
                 headers=_agent_auth_headers(_host),
             )
-            if r.status_code >= 400:
-                raise HTTPException(r.status_code, r.text)
+            if not 200 <= r.status_code < 300:
+                raise HTTPException(502, "Agent archive request failed")
             headers = {}
             cd = r.headers.get("content-disposition")
             if cd:
@@ -619,7 +623,7 @@ async def proxy_snap_restore_url_by_host(
 ):
     _host, url = await _agent_url_for_host_id(host_id, "/snapshot/restore_url", db)
     try:
-        async with httpx.AsyncClient(timeout=120.0) as c:
+        async with httpx.AsyncClient(timeout=120.0, follow_redirects=False, trust_env=False) as c:
             r = await c.post(url, json=body or {}, headers=_agent_auth_headers(_host))
             return r.json()
     except Exception as e:
@@ -636,7 +640,7 @@ async def proxy_snap_restore_upload_by_host(
 ):
     _host, url = await _agent_url_for_host_id(host_id, "/snapshot/restore_upload", db)
     try:
-        async with httpx.AsyncClient(timeout=TIMEOUT) as c:
+        async with httpx.AsyncClient(timeout=TIMEOUT, follow_redirects=False, trust_env=False) as c:
             files = {
                 "file": (
                     file.filename,
@@ -664,7 +668,7 @@ async def proxy_cleanup_by_host(
 ):
     _host, url = await _agent_url_for_host_id(host_id, "/cleanup", db)
     try:
-        async with httpx.AsyncClient(timeout=120.0) as c:
+        async with httpx.AsyncClient(timeout=120.0, follow_redirects=False, trust_env=False) as c:
             r = await c.post(url, json=body or {}, headers=_agent_auth_headers(_host))
             return r.json()
     except Exception as e:
@@ -694,7 +698,7 @@ async def proxy_clone_snapshot(
         src_host = src_result.scalar_one_or_none()
         dst_result = await db.execute(select(Host).where(Host.ip == target_ip))
         dst_host = dst_result.scalar_one_or_none()
-        async with httpx.AsyncClient(timeout=None) as c:
+        async with httpx.AsyncClient(timeout=None, follow_redirects=False, trust_env=False) as c:
             src_urls = await _candidate_agent_urls(
                 source_ip, f"/snapshot/archive/{name}", db
             )
@@ -807,13 +811,13 @@ async def proxy_ping(
         result = await db.execute(select(Host).where(Host.ip == host_ip))
         ping_host = result.scalars().first()
         urls = await _candidate_agent_urls(host_ip, "/health", db)
-        async with httpx.AsyncClient(timeout=TIMEOUT) as c:
+        async with httpx.AsyncClient(timeout=TIMEOUT, follow_redirects=False, trust_env=False) as c:
             last_error = ""
             for url in urls:
                 start = time.perf_counter()
                 try:
                     r = await c.get(url, headers=_agent_auth_headers(ping_host))
-                    if r.status_code >= 400:
+                    if not 200 <= r.status_code < 300:
                         last_error = f"{url} status={r.status_code}"
                         continue
                     latency = int((time.perf_counter() - start) * 1000)
@@ -1313,7 +1317,7 @@ async def _server_patch_worker(job_id: int, host_ip: str, body: dict):
                 await db.commit()
 
                 async with httpx.AsyncClient(
-                    timeout=None
+                    timeout=None, follow_redirects=False, trust_env=False
                 ) as client:  # No timeout - let it complete
                     pushed = False
                     last_error = None
@@ -1343,7 +1347,7 @@ async def _server_patch_worker(job_id: int, host_ip: str, body: dict):
                                     files=files_to_send,
                                     headers=_agent_auth_headers(push_host),
                                 )
-                                if resp.status_code < 400:
+                                if 200 <= resp.status_code < 300:
                                     pushed = True
                                     update_log(
                                         f"All {len(downloaded)} packages uploaded successfully"
@@ -1642,7 +1646,7 @@ async def run_command(
         run_host_result = await db.execute(select(Host).where(Host.ip == host_ip))
         run_host = run_host_result.scalar_one_or_none()
         urls = await _candidate_agent_urls(host_ip, "/run", db)
-        async with httpx.AsyncClient(timeout=body.timeout + 5.0) as client:
+        async with httpx.AsyncClient(timeout=body.timeout + 5.0, follow_redirects=False, trust_env=False) as client:
             last_error = ""
             for url in urls:
                 r = await client.post(
@@ -1654,7 +1658,7 @@ async def run_command(
                     },
                     headers=_agent_auth_headers(run_host),
                 )
-                if r.status_code < 400:
+                if 200 <= r.status_code < 300:
                     return r.json()
                 last_error = f"{url} status={r.status_code}"
             raise HTTPException(
@@ -1690,7 +1694,7 @@ async def run_command_by_host_id(
     host, url = await _agent_url_for_host_id(host_id, "/run", db)
     _audit_command(user, host.ip, cmd)
     try:
-        async with httpx.AsyncClient(timeout=body.timeout + 5.0) as client:
+        async with httpx.AsyncClient(timeout=body.timeout + 5.0, follow_redirects=False, trust_env=False) as client:
             r = await client.post(
                 url,
                 json={
