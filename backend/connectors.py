@@ -74,13 +74,18 @@ class SshConnector(Connector):
         self._client = None
 
     async def connect(self) -> bool:
+        await self.close()
         ip = getattr(self.host, "ip", None) if self.host is not None else None
         if not ip or not self.credentials.get("username"):
-            return True  # simulated (no creds)
+            return False
+        client = None
         try:
             import paramiko
             client = paramiko.SSHClient()
-            client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+            # Trust only host keys provisioned out of band for the controller
+            # service account. Unknown and changed keys must fail closed.
+            client.load_system_host_keys()
+            client.set_missing_host_key_policy(paramiko.RejectPolicy())
             client.connect(ip, username=self.credentials["username"],
                           password=self.credentials.get("password"),
                           key_filename=self.credentials.get("key_filename"),
@@ -88,27 +93,44 @@ class SshConnector(Connector):
             self._client = client
             return True
         except Exception:
-            self._client = None
+            if client is not None:
+                try:
+                    client.close()
+                except Exception:
+                    pass
             return False
 
     async def run(self, template, params=None) -> CommandResult:
-        import time
-        if self._client is not None:
-            try:
-                stdin, stdout, stderr = self._client.exec_command(template, timeout=self.timeout)
-                out = stdout.read().decode("utf-8", "replace")
-                err = stderr.read().decode("utf-8", "replace")
-                rc = stdout.channel.recv_exit_status()
-                return CommandResult(exit_code=rc, stdout=out, stderr=err, ok=(rc == 0))
-            except Exception as e:
-                return CommandResult(ok=False, stderr=str(e), exit_code=1)
-        return CommandResult(ok=True, stdout="ssh-ok")  # simulated
+        if self._client is None:
+            return CommandResult(ok=False, stderr="SSH connection unavailable", exit_code=1)
+        try:
+            stdin, stdout, stderr = self._client.exec_command(template, timeout=self.timeout)
+            out = stdout.read().decode("utf-8", "replace")
+            err = stderr.read().decode("utf-8", "replace")
+            rc = stdout.channel.recv_exit_status()
+            return CommandResult(exit_code=rc, stdout=out, stderr=err, ok=(rc == 0))
+        except Exception as e:
+            return CommandResult(ok=False, stderr=str(e), exit_code=1)
 
     async def put_file(self, local, remote) -> bool:
-        return True
+        if self._client is None:
+            return False
+        try:
+            with self._client.open_sftp() as sftp:
+                sftp.put(local, remote)
+            return True
+        except Exception:
+            return False
 
     async def get_file(self, remote, local) -> bool:
-        return True
+        if self._client is None:
+            return False
+        try:
+            with self._client.open_sftp() as sftp:
+                sftp.get(remote, local)
+            return True
+        except Exception:
+            return False
 
     async def facts(self) -> dict:
         return {"transport": "ssh"}

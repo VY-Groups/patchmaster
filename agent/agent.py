@@ -464,21 +464,6 @@ if FLASK_AVAILABLE:
     app = Flask(__name__)
     app.config["MAX_CONTENT_LENGTH"] = None  # No limit - handle uploads of any size
 
-    # Canonical health endpoint (guaranteed here so the agent API is never
-    # without a health route even if the split-module import is skipped).
-    @app.route("/health")
-    def _health():
-        try:
-            import platform as _platform
-            reboot_required = False
-            mgr = globals().get("pkg_mgr")
-            checker = getattr(mgr, "check_reboot", None) if mgr is not None else None
-            if callable(checker):
-                reboot_required = bool(checker())
-            version = globals().get("__version__", "unknown")
-            return jsonify({"status": "ok", "hostname": _platform.node() or "", "os": _platform.system() or "", "agent_version": str(version), "reboot_required": reboot_required})
-        except Exception as _e:
-            return jsonify({"status": "ok", "reboot_required": False, "error": str(_e)}), 200
 else:
     app = None
 
@@ -1027,12 +1012,7 @@ def main(port=8080, metrics_port=9100):
     while True:
         try:
             logger.info("Agent API starting on port %s", port)
-            _app = _hub.app
-            @_app.before_request
-            def _log_path():
-                import sys
-                print("BEFORE_REQUEST path=", __import__("flask").request.path, flush=True)
-            _app.run(host="0.0.0.0", port=port, debug=False, use_reloader=False)
+            app.run(host="0.0.0.0", port=port, debug=False, use_reloader=False)
         except KeyboardInterrupt:
             raise
         except SystemExit as exc:
