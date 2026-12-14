@@ -152,3 +152,28 @@ def authorized_backup_request(host, request, *, requester_id):
         fields={"execution_id", "config_id", "backup_log_id", "artifact"},
         key_name="PM_AGENT_RECOVERY_PUBLIC_KEY", endpoint="/backup/restore",
     )
+
+
+def signed_service_policy_request(host, request, *, requester_id):
+    from service_policy_protocol import validate_service_policy
+
+    validate_service_policy(request)
+    if type(requester_id) is not int or requester_id <= 0:
+        raise ValueError("Registered requester required")
+    origin, tls, headers = trusted_agent_transport(host)
+    try:
+        seed = base64.b64decode(os.environ.get("PM_AGENT_EXECUTION_SIGNING_KEY", ""), validate=True)
+        key = Ed25519PrivateKey.from_private_bytes(seed)
+    except (ValueError, TypeError):
+        raise ValueError("Execution signing authority unavailable") from None
+    payload = dict(request)
+    issued = int(time.time())
+    validate_signing_key("PM_AGENT_EXECUTION_PUBLIC_KEY", key, now=issued)
+    body = {"version": 1, "operation": "service_policy", "agent_id": host.agent_id,
+            "execution_id": payload["execution_id"], "requester_id": requester_id,
+            "payload_sha256": hashlib.sha256(_json(payload)).hexdigest(),
+            "issued_at": issued, "expires_at": issued + 300}
+    payload["authorization"] = {
+        "body": body, "signature": base64.b64encode(key.sign(canonical(body))).decode("ascii"),
+    }
+    return payload, origin + "/policy/apply", tls, headers

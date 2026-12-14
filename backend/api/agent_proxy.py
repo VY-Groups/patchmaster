@@ -779,6 +779,33 @@ async def proxy_patch(
     return await _dispatch_reserved_execution(db, host, user, payload, url, tls, headers)
 
 
+@router.post("/{host_ip}/policy/service")
+async def proxy_signed_service_policy(
+    host_ip: str,
+    body: dict,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(require_role(UserRole.admin)),
+):
+    from execution_authority import signed_service_policy_request
+    from api.jobs_v2 import _ensure_patch_license_for_host
+
+    if not _is_valid_ip(host_ip):
+        raise HTTPException(400, "Invalid agent address")
+    hosts = (await db.execute(select(Host).where(Host.ip == host_ip))).scalars().all()
+    if len(hosts) != 1:
+        raise HTTPException(409, "Unique registered agent identity required")
+    host = hosts[0]
+    _ensure_patch_license_for_host(host)
+    if "linux" not in (host.os or "").lower() and not any(
+            token in (host.os or "").lower() for token in ("ubuntu", "debian", "rhel", "red hat", "rocky", "almalinux", "centos", "suse", "fedora")):
+        raise HTTPException(409, "Linux systemd service policy required")
+    try:
+        payload, url, tls, headers = signed_service_policy_request(host, body, requester_id=user.id)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from None
+    return await _dispatch_reserved_execution(db, host, user, payload, url, tls, headers)
+
+
 async def _dispatch_reserved_execution(db, host, user, payload, url, tls, headers):
     from sqlalchemy.dialects.postgresql import insert
     from models.db_models.patching import DirectExecution
@@ -1677,84 +1704,6 @@ import re as _re
 
 LIVE_CMD_ENABLED = os.getenv("LIVE_CMD_ENABLED", "true").lower() == "true"
 
-# Only commands starting with one of these prefixes are permitted.
-# All other commands are blocked by default.
-_ALLOWED_CMD_PREFIXES = {
-    # System info / monitoring
-    "df",
-    "du",
-    "free",
-    "top",
-    "uptime",
-    "date",
-    "uname",
-    "hostname",
-    "whoami",
-    "id",
-    # Process / network
-    "ps",
-    "netstat",
-    "ss",
-    "ip addr",
-    "ip route",
-    "ip link",
-    "ping",
-    # File inspection (read-only)
-    "ls",
-    "cat",
-    "tail",
-    "head",
-    "grep",
-    "find",
-    "awk",
-    "sed",
-    # Journaling / logs
-    "journalctl",
-    "dmesg",
-    # Service status (status only)
-    "systemctl status",
-    "systemctl is-active",
-    "systemctl is-enabled",
-    "systemctl list-units",
-    # Hardware
-    "lsblk",
-    "lspci",
-    "lsusb",
-    "lscpu",
-    "lsmem",
-    # Package info (read-only list/query)
-    "apt list",
-    "apt-cache",
-    "dpkg -l",
-    "dpkg --list",
-    "dpkg -s",
-    "dnf list",
-    "yum list",
-    "rpm -q",
-    "rpm -qa",
-    "rpm -qi",
-    "pacman -Q",
-    "pacman -Si",
-    "pkg info",
-    "pkg list",
-    "apk info",
-    "apk list",
-    "zypper info",
-    "zypper se",
-    # Windows
-    "winget list",
-    "winget show",
-    "get-service",
-    "get-process",
-    "get-computerinfo",
-    "dir",
-    "type",
-    "ipconfig",
-    "netstat",
-    # Disk usage
-    "lsof",
-}
-
 from pydantic import BaseModel as _BaseModel
 
 
@@ -1791,16 +1740,32 @@ class RunCommandRequest(_BaseModel):
 
 
 def _is_command_allowed(cmd: str) -> bool:
-    """Check command against strict allowlist. Returns True if allowed."""
-    cmd_lower = cmd.strip().lower()
-    for prefix in _ALLOWED_CMD_PREFIXES:
-        if (
-            cmd_lower == prefix
-            or cmd_lower.startswith(prefix + " ")
-            or cmd_lower.startswith(prefix + "\t")
-        ):
-            return True
-    return False
+    from diagnostic_commands import known_diagnostic
+    return known_diagnostic(cmd)
+
+
+async def _run_fixed_diagnostic(host, command, timeout, working_dir):
+    from execution_authority import trusted_agent_transport
+
+    if not _is_command_allowed(command) or working_dir:
+        raise HTTPException(400, "Only fixed read-only diagnostics are allowed")
+    if type(timeout) is not int or not 1 <= timeout <= 60:
+        raise HTTPException(400, "Diagnostic timeout must be 1–60 seconds")
+    try:
+        origin, tls, headers = trusted_agent_transport(host)
+        async with httpx.AsyncClient(timeout=timeout + 5.0, verify=tls,
+                                     follow_redirects=False, trust_env=False) as client:
+            response = await client.post(origin + "/run", json={
+                "command": command, "timeout": timeout, "working_dir": "",
+            }, headers=headers)
+        result = response.json()
+        if response.status_code != 200 or not isinstance(result, dict) or type(result.get("rc")) is not int:
+            raise HTTPException(502, "Diagnostic refused or unavailable")
+        return result
+    except httpx.TimeoutException:
+        raise HTTPException(504, "Diagnostic timed out") from None
+    except (httpx.HTTPError, ValueError):
+        raise HTTPException(502, "Trusted agent diagnostic unavailable") from None
 
 
 @router.post("/{host_ip}/run")
@@ -1810,54 +1775,15 @@ async def run_command(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(require_role(UserRole.admin, UserRole.operator)),
 ):
-    """Execute a pre-approved read-only command on a registered host via its agent.
-    Admin/operator only. Command must match the strict allowlist.
-    """
     if not LIVE_CMD_ENABLED:
-        raise HTTPException(403, "Live command execution is disabled on this server.")
-    if user.role not in (UserRole.admin, UserRole.operator):
-        raise HTTPException(403, "Only admin/operator can run commands")
-
-    cmd = body.command.strip()
-    if not cmd:
-        raise HTTPException(400, "Command cannot be empty")
-    if not _is_command_allowed(cmd):
-        raise HTTPException(
-            400,
-            f"Command not permitted. Only pre-approved read-only commands are allowed. "
-            f"Contact your administrator to add new commands to the allowlist.",
-        )
-    if body.timeout < 1 or body.timeout > 300:
-        raise HTTPException(400, "Timeout must be 1–300 seconds")
-
-    _audit_command(user, host_ip, cmd)
-    await _validate_host_ip(host_ip, db)
-    try:
-        run_host_result = await db.execute(select(Host).where(Host.ip == host_ip))
-        run_host = run_host_result.scalar_one_or_none()
-        urls = await _candidate_agent_urls(host_ip, "/run", db)
-        async with httpx.AsyncClient(timeout=body.timeout + 5.0, follow_redirects=False, trust_env=False) as client:
-            last_error = ""
-            for url in urls:
-                r = await client.post(
-                    url,
-                    json={
-                        "command": cmd,
-                        "timeout": body.timeout,
-                        "working_dir": body.working_dir,
-                    },
-                    headers=_agent_auth_headers(run_host),
-                )
-                if 200 <= r.status_code < 300:
-                    return r.json()
-                last_error = f"{url} status={r.status_code}"
-            raise HTTPException(
-                502, f"Agent unreachable: {last_error or 'all candidate ports failed'}"
-            )
-    except httpx.TimeoutException:
-        raise HTTPException(504, "Command timed out")
-    except Exception as e:
-        raise HTTPException(502, f"Agent unreachable: {e}")
+        raise HTTPException(403, "Live command execution is disabled")
+    if not _is_valid_ip(host_ip):
+        raise HTTPException(400, "Invalid agent address")
+    hosts = (await db.execute(select(Host).where(Host.ip == host_ip))).scalars().all()
+    if len(hosts) != 1:
+        raise HTTPException(409, "Unique registered agent identity required")
+    _audit_command(user, host_ip, body.command)
+    return await _run_fixed_diagnostic(hosts[0], body.command, body.timeout, body.working_dir)
 
 
 @router.post("/by-host/{host_id}/run")
@@ -1868,38 +1794,10 @@ async def run_command_by_host_id(
     user: User = Depends(require_role(UserRole.admin, UserRole.operator)),
 ):
     if not LIVE_CMD_ENABLED:
-        raise HTTPException(403, "Live command execution is disabled on this server.")
-    if user.role not in (UserRole.admin, UserRole.operator):
-        raise HTTPException(403, "Only admin/operator can run commands")
-    cmd = body.command.strip()
-    if not cmd:
-        raise HTTPException(400, "Command cannot be empty")
-    if not _is_command_allowed(cmd):
-        raise HTTPException(
-            400,
-            "Command not permitted. Only pre-approved read-only commands are allowed.",
-        )
-    if body.timeout < 1 or body.timeout > 300:
-        raise HTTPException(400, "Timeout must be 1–300 seconds")
-    host, url = await _agent_url_for_host_id(host_id, "/run", db)
-    _audit_command(user, host.ip, cmd)
-    try:
-        async with httpx.AsyncClient(timeout=body.timeout + 5.0, follow_redirects=False, trust_env=False) as client:
-            r = await client.post(
-                url,
-                json={
-                    "command": cmd,
-                    "timeout": body.timeout,
-                    "working_dir": body.working_dir,
-                },
-                headers=_agent_auth_headers(host),
-            )
-            payload = r.json()
-            if isinstance(payload, dict):
-                payload.setdefault("host_ip", host.ip)
-                payload.setdefault("host_id", host.id)
-            return payload
-    except httpx.TimeoutException:
-        raise HTTPException(504, "Command timed out")
-    except Exception as e:
-        raise HTTPException(502, f"Agent unreachable: {e}")
+        raise HTTPException(403, "Live command execution is disabled")
+    host = await db.get(Host, host_id)
+    if host is None:
+        raise HTTPException(404, "Host not found")
+    _audit_command(user, host.ip, body.command)
+    result = await _run_fixed_diagnostic(host, body.command, body.timeout, body.working_dir)
+    return {**result, "host_ip": host.ip, "host_id": host.id}

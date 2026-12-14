@@ -202,3 +202,25 @@ availability and actual reboot identity change need dedicated Windows
 Server acceptance before enabling in production. The frontend supports
 submitting a signed reconciliation attestation and transferring approved
 artifacts separately from installation.
+
+
+## Fixed diagnostics and signed service remediation
+
+Live diagnostic commands now use an exact, cross-checked argv catalog
+with no shell, arbitrary arguments or caller-selected working directory.
+The controller uses the registered endpoint token and configured HTTPS
+trust, and the agent requires its registered token. Legacy arbitrary
+DevOps scripts and YAML mutation are refused, including controller
+dispatch to older agents. This intentionally restricts legacy policy and
+admin-task functionality until migration.
+
+Administrators can POST a typed request with execution_id, unit and
+desired_state (active or inactive) to /api/agent/{host_ip}/policy/service.
+The controller signs the operation using the execution authority and
+reserves the ID before verified TLS dispatch. The Linux agent requires
+the unit to appear in the protected PM_AGENT_MANAGED_SERVICE_UNITS JSON
+list, independently verifies the grant, and uses the shared crash fence.
+A fixed systemctl argv observes state before and after mutation; a
+successful subprocess exit alone is not completion. Unverified mutation
+retains the fence. This is bounded service-state remediation, not a
+complete CIS benchmark, arbitrary policy engine, or Windows remediation.

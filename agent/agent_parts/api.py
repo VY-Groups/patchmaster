@@ -673,28 +673,7 @@ def cleanup_resources():
 @_hub.app.route("/devops/run", methods=["POST"])
 @_hub._require_auth
 def devops_run():
-    """Run DevOps workflow from YAML definition."""
-    data = request.get_json(silent=True) or {}
-    yaml_content = data.get("yaml")
-    if not yaml_content:
-        return jsonify({"error": "No YAML provided"}), 400
-    try:
-        workflow = yaml.safe_load(yaml_content)
-    except Exception as e:
-        return jsonify({"error": f"YAML parse error: {e}"}), 400
-    # Example: run steps defined in YAML
-    results = []
-    for step in workflow.get("steps", []):
-        cmd = step.get("run")
-        if cmd:
-            # Wrap string commands in a shell so pipes/redirects work
-            if _hub.IS_WINDOWS:
-                shell_cmd = ["cmd.exe", "/c", cmd]
-            else:
-                shell_cmd = ["bash", "-c", cmd]
-            rc, out = _hub.run_cmd(shell_cmd, timeout=step.get("timeout", 600))
-            results.append({"step": step.get("name", cmd), "rc": rc, "output": out})
-    return jsonify({"results": results})
+    return jsonify({"error": "Arbitrary workflow scripts require a signed, verified execution protocol"}), 409
 
 
 # === DEVOPS & POLICY ENGINE ===
@@ -804,156 +783,54 @@ def run_script_step(script, shell="bash"):
 @_hub.app.route("/policy/apply", methods=["POST"])
 @_hub._require_auth
 def apply_policy():
-    """Apply a YAML-based configuration policy."""
-    data = request.get_json(silent=True) or {}
-    policy_yaml = data.get("policy")
+    """Only signed typed service policy; no arbitrary YAML or shell."""
+    from .execution_authorization import verified_grant, consume_grant
+    from .service_policy import admitted_service_policy, run_service_policy
 
-    if not policy_yaml:
-        return jsonify({"status": "error", "message": "No policy provided"}), 400
-
+    error = _registered_execution_token_error()
+    if error is not None:
+        return error
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "Signed typed service policy required"}), 400
+    payload = {key: value for key, value in data.items() if key != "authorization"}
     try:
-        import yaml
-
-        policy = yaml.safe_load(policy_yaml)
-        name = policy.get("name", "Unknown Policy")
-        steps = policy.get("steps", [])
-        results = []
-
-        _hub.logger.info(f"Applying Policy: {name}")
-
-        for step in steps:
-            step_name = step.get("name", "Unnamed Step")
-            module = step.get("module")
-            try:
-                if module == "service":
-                    apply_service_state(
-                        step.get("service"),
-                        step.get("state", "running"),
-                        step.get("enable"),
-                    )
-                elif module == "file":
-                    apply_file_state(
-                        step.get("path"),
-                        step.get("content"),
-                        step.get("state", "present"),
-                        step.get("mode"),
-                    )
-                elif module == "script":
-                    out = run_script_step(
-                        step.get("run") or step.get("script"), step.get("shell", "bash")
-                    )
-                    results.append(
-                        {"step": step_name, "status": "success", "output": out}
-                    )
-                    continue  # Skip default success append
-                elif module == "package":
-                    # Re-use existing package manager logic?
-                    pkg = step.get("package")
-                    state = step.get("state", "installed")
-                    if state == "installed":
-                        # Simple install wrapper
-                        if _hub.IS_WINDOWS:
-                            _hub.run_cmd(
-                                ["winget", "install", "-e", "--id", pkg]
-                            )  # simplistic
-                        else:
-                            if shutil.which("apt-get"):
-                                _hub.run_cmd(["apt-get", "install", "-y", pkg])
-                            elif shutil.which("yum"):
-                                _hub.run_cmd(["yum", "install", "-y", pkg])
-                    elif state == "absent":
-                        if _hub.IS_WINDOWS:
-                            _hub.run_cmd(["winget", "uninstall", "-e", "--id", pkg])
-                        else:
-                            if shutil.which("apt-get"):
-                                _hub.run_cmd(["apt-get", "remove", "-y", pkg])
-                            elif shutil.which("yum"):
-                                _hub.run_cmd(["yum", "remove", "-y", pkg])
-
-                results.append({"step": step_name, "status": "success"})
-            except Exception as e:
-                _hub.logger.error(f"Step '{step_name}' failed: {e}")
-                results.append({"step": step_name, "status": "failed", "error": str(e)})
-                if step.get("ignore_errors") is not True:
-                    return jsonify(
-                        {
-                            "status": "failed",
-                            "step": step_name,
-                            "error": str(e),
-                            "results": results,
-                        }
-                    ), 500
-
-        return jsonify({"status": "success", "results": results})
-
-    except Exception as e:
-        _hub.logger.error(f"Policy application failed: {e}")
-        return jsonify({"status": "error", "message": str(e)}), 500
+        admitted_service_policy(payload)
+    except (ValueError, TypeError):
+        return jsonify({"error": "Explicit endpoint-approved service policy required"}), 409
+    grant = data.get("authorization")
+    if verified_grant(payload, grant, operation="service_policy") is None:
+        return jsonify({"error": "Signed service policy authorization required"}), 403
+    ok, msg = _hub.run_async_job(
+        "service_policy", run_service_policy, payload,
+        execution_admission=lambda: consume_grant(payload, grant, operation="service_policy"),
+    )
+    if not ok:
+        return jsonify({"error": msg}), 409
+    return jsonify({"status": "started", "job": "service_policy",
+                    "execution_id": payload["execution_id"]})
 
 
 # === LIVE COMMAND RUNNER ===
 
-_BLOCKED_CMDS = re.compile(
-    r"\b(rm\s+-rf\s+/|mkfs|dd\s+if=|:(){ :|:&};:|shutdown|halt|poweroff|init\s+0)\b",
-    re.IGNORECASE,
-)
-
-
 @_hub.app.route("/run", methods=["POST"])
 @_hub._require_auth
 def run_command():
-    """Execute an ad-hoc shell command. Blocks destructive patterns.
+    """Fixed diagnostics only; never execute caller-controlled shell strings."""
+    from .diagnostic_commands import diagnostic_argv
 
-    Accepts optional 'working_dir' to set the cwd for the command.
-    'cd /some/path' commands are handled by updating the working_dir
-    in the response so the caller can track state client-side.
-    """
-    data = request.get_json(silent=True) or {}
-    cmd = (data.get("command") or "").strip()
-    timeout = int(data.get("timeout") or 30)
-    working_dir = (data.get("working_dir") or "").strip() or None
-
-    if not cmd:
-        return jsonify({"error": "command required"}), 400
-    if _BLOCKED_CMDS.search(cmd):
-        return jsonify(
-            {"error": "Command blocked: contains potentially destructive operation"}
-        ), 400
-    if timeout < 1 or timeout > 300:
-        timeout = 30
-
-    # Validate working_dir exists if provided
-    if working_dir and not os.path.isdir(working_dir):
-        return jsonify({"error": f"working_dir not found: {working_dir}"}), 400
-
-    # Handle bare 'cd <path>' — resolve the new dir and return it without running a subprocess
-    _cd_match = re.match(r"^cd\s+(.+)$", cmd)
-    if _cd_match:
-        raw_target = _cd_match.group(1).strip().strip("\"'")
-        if raw_target == "-":
-            new_dir = working_dir or os.getcwd()
-        elif os.path.isabs(raw_target):
-            new_dir = raw_target
-        else:
-            base = working_dir or os.getcwd()
-            new_dir = os.path.normpath(os.path.join(base, raw_target))
-        if not os.path.isdir(new_dir):
-            return jsonify(
-                {
-                    "rc": 1,
-                    "output": f"cd: {raw_target}: No such file or directory",
-                    "command": cmd,
-                    "working_dir": working_dir or "",
-                }
-            )
-        return jsonify({"rc": 0, "output": "", "command": cmd, "working_dir": new_dir})
-
-    if _hub.IS_WINDOWS:
-        shell_cmd = ["cmd.exe", "/c", cmd]
-    else:
-        shell_cmd = ["bash", "-c", cmd]
-
-    rc, out = _hub.run_cmd(shell_cmd, timeout=timeout, cwd=working_dir)
-    return jsonify(
-        {"rc": rc, "output": out, "command": cmd, "working_dir": working_dir or ""}
-    )
+    error = _registered_execution_token_error()
+    if error is not None:
+        return error
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or set(data) - {"command", "timeout", "working_dir"}:
+        return jsonify({"error": "Invalid diagnostic request"}), 400
+    cmd = data.get("command")
+    argv = diagnostic_argv(cmd, windows=_hub.IS_WINDOWS)
+    timeout = data.get("timeout", 30)
+    if argv is None or data.get("working_dir") not in (None, ""):
+        return jsonify({"error": "Only fixed read-only diagnostics are allowed"}), 400
+    if type(timeout) is not int or not 1 <= timeout <= 60:
+        return jsonify({"error": "Diagnostic timeout must be 1–60 seconds"}), 400
+    rc, out = _hub.run_cmd(list(argv), timeout=timeout)
+    return jsonify({"rc": rc, "output": out, "command": cmd, "working_dir": ""})
