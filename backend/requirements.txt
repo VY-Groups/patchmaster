@@ -31,7 +31,7 @@ pywinrm>=0.5.0
 pypsrp>=0.8.0
 # Enterprise hardening additions
 slowapi==0.1.9          # Rate limiting (brute-force protection)
-authlib==1.6.12         # OIDC/OAuth2 SSO (Okta, Azure AD, Google, Keycloak)
+authlib==1.9.1          # OIDC/OAuth2 SSO (Okta, Azure AD, Google, Keycloak)
 itsdangerous==2.2.0     # Secure token signing for OIDC state param
 strawberry-graphql[fastapi]>=0.217.0  # GraphQL API support
 dulwich>=0.25.0            # Pure-Python Git implementation for PatchRepo
