@@ -74,6 +74,7 @@ from api.counter_plan import router as counter_plan_router
 from api.evidence import router as evidence_router
 from api.tenants import router as tenants_router
 from api.ring_rollout import router as ring_rollout_router
+from rollout_dispatch import dispatch_loop
 from api.relay import router as relay_router
 from api.relay_identity import router as relay_identity_router
 from api.vault_admin import router as vault_admin_router
@@ -224,6 +225,7 @@ async def lifespan(app: FastAPI):
 
     # Background tasks
     ensure_ops_queue_started(worker_count=int(os.getenv("PM_OPS_QUEUE_WORKERS", "2")))
+    rollout_dispatch_task = asyncio.create_task(dispatch_loop())
     asyncio.create_task(backup_scheduler_loop())
     asyncio.create_task(mirror_scheduler_loop())
     asyncio.create_task(runbook_scheduler_loop())
@@ -239,7 +241,11 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.warning(f"Monitoring startup check failed: {e}")
 
-    yield
+    try:
+        yield
+    finally:
+        rollout_dispatch_task.cancel()
+        await asyncio.gather(rollout_dispatch_task, return_exceptions=True)
 
 
 app = FastAPI(title="Patch-SecOps Solution by VYGROUP", version="2.0.17", lifespan=lifespan)

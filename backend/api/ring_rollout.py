@@ -16,7 +16,7 @@ from pydantic import BaseModel, ConfigDict
 from sqlalchemy import desc, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from api.ops_queue import enqueue_operation
+from rollout_dispatch import stage_dispatch
 from auth import require_role
 from database import async_session, get_db
 from evidence import create_bundle
@@ -96,6 +96,9 @@ class RingRolloutRunOut(BaseModel):
     request_payload: dict[str, Any]
     summary: dict[str, Any]
     queue_job_id: str
+    dispatch_state: str | None = None
+    dispatch_claimed_at: datetime | None = None
+    dispatch_finished_at: datetime | None = None
     started_at: datetime | None = None
     completed_at: datetime | None = None
     created_at: datetime
@@ -121,6 +124,9 @@ def _serialize_run(run: RingRolloutRun) -> RingRolloutRunOut:
         request_payload=run.request_payload or {},
         summary=run.summary or {},
         queue_job_id=run.queue_job_id or "",
+        dispatch_state=getattr(run, "dispatch_state", None),
+        dispatch_claimed_at=getattr(run, "dispatch_claimed_at", None),
+        dispatch_finished_at=getattr(run, "dispatch_finished_at", None),
         started_at=run.started_at,
         completed_at=run.completed_at,
         created_at=run.created_at,
@@ -698,30 +704,6 @@ async def _execute_rollout_run(run_id: int) -> dict[str, Any]:
             return {"status": "failed", "run_id": run_id, "error": str(exc)}
 
 
-async def _enqueue_rollout_run_job(
-    run: RingRolloutRun,
-    request: Request,
-    requested_by: str,
-    op_note: str = "",
-) -> dict[str, Any]:
-    request_id = str(getattr(getattr(request, "state", object()), "request_id", "") or "")
-    trace_token = str(getattr(getattr(request, "state", object()), "trace_token", "") or "")
-    run_id = run.id
-
-    async def _runner():
-        return await _execute_rollout_run(run_id)
-
-    queue_job = await enqueue_operation(
-        op_type="ring_rollout.run",
-        payload={"policy_id": run.policy_id, "run_id": run_id, "action": run.action.value if hasattr(run.action, "value") else str(run.action), "note": op_note},
-        runner=_runner,
-        requested_by=requested_by,
-        request_id=request_id or None,
-        trace_token=trace_token or None,
-    )
-    return queue_job
-
-
 @router.get("/policies", response_model=list[RingRolloutPolicyOut])
 async def list_rollout_policies(
     db: AsyncSession = Depends(get_db),
@@ -898,17 +880,8 @@ async def launch_rollout(
     )
     db.add(run)
     await db.flush()
-    # The queue worker uses a separate transaction.
-    await db.commit()
-    await db.refresh(run)
-    queue_job = await _enqueue_rollout_run_job(
-        run=run,
-        request=request,
-        requested_by=getattr(current_user, "username", "system"),
-        op_note="launch",
-    )
-    run.queue_job_id = str(queue_job.get("id", ""))
-    db.add(run)
+    # Persist dispatch, launch and audit atomically.
+    queue_job = stage_dispatch(run, current_user.username, "launch")
     await _audit_rollout_event(
         db,
         current_user,
@@ -935,7 +908,8 @@ async def approve_rollout_checkpoint(
         raise HTTPException(status_code=404, detail="Rollout run not found")
     summary = dict(run.summary or {})
     awaiting = dict(summary.get("awaiting_approval") or {})
-    if not awaiting or run.status != RingRolloutStatus.pending:
+    if (not awaiting or run.status != RingRolloutStatus.pending or
+            getattr(run, "dispatch_state", None) != "waiting"):
         raise HTTPException(status_code=409, detail="Run is not waiting for approval")
     if current_user.username == run.requested_by:
         raise HTTPException(status_code=403, detail="Requester cannot approve own rollout")
@@ -980,16 +954,7 @@ async def approve_rollout_checkpoint(
                 "payload": {"ring_index": ring_index, "by": current_user.username,
                             "note": body.note.strip(), "policy_digest": (run.request_payload or {}).get("policy_digest")}}],
     )
-    await db.commit()
-    await db.refresh(run)
-    queue_job = await _enqueue_rollout_run_job(
-        run=run,
-        request=request,
-        requested_by=getattr(current_user, "username", "system"),
-        op_note="approval_resume",
-    )
-    run.queue_job_id = str(queue_job.get("id", ""))
-    db.add(run)
+    queue_job = stage_dispatch(run, current_user.username, "approval_resume")
     await db.commit()
     await db.refresh(run)
     return {"status": "accepted", "run": _serialize_run(run), "job": queue_job}
@@ -1007,7 +972,8 @@ async def reject_rollout_checkpoint(
         raise HTTPException(status_code=404, detail="Rollout run not found")
     summary = dict(run.summary or {})
     awaiting = dict(summary.get("awaiting_approval") or {})
-    if not awaiting or run.status != RingRolloutStatus.pending:
+    if (not awaiting or run.status != RingRolloutStatus.pending or
+            getattr(run, "dispatch_state", None) != "waiting"):
         raise HTTPException(status_code=409, detail="Run is not waiting for approval")
     ring_index = int(awaiting.get("ring_index", 0))
     decisions = list(summary.get("approval_decisions") or [])
@@ -1025,6 +991,8 @@ async def reject_rollout_checkpoint(
     summary.pop("awaiting_approval", None)
     run.summary = summary
     run.status = RingRolloutStatus.canceled
+    run.dispatch_state = "terminal"
+    run.dispatch_finished_at = _utcnow()
     run.completed_at = _utcnow()
     db.add(run)
     await _audit_rollout_event(

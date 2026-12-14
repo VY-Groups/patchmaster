@@ -66,7 +66,7 @@ def test_policy_digest_changes_when_scope_changes():
 def test_requester_cannot_approve_own_rollout():
     db = AsyncMock()
     db.get.return_value = SimpleNamespace(
-        status=RingRolloutStatus.pending, requested_by="requester",
+        status=RingRolloutStatus.pending, dispatch_state="waiting", requested_by="requester",
         summary={"awaiting_approval": {"ring_index": 0}})
     with pytest.raises(HTTPException) as exc:
         asyncio.run(rr.approve_rollout_checkpoint(
