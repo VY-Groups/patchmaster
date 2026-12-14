@@ -69,6 +69,11 @@ def consume_grant(payload, grant, *, operation="patch"):
     if body is None:
         raise ValueError("Invalid execution authorization")
     execution_id = body["execution_id"]
+    with open(os.path.join(_hub.STATE_DIR, "patch-execution.active"), encoding="utf-8") as handle:
+        fence = json.load(handle)
+    if (not isinstance(fence, dict) or not isinstance(fence.get("fence_id"), str)
+            or not ID.fullmatch(fence["fence_id"])):
+        raise OSError("Persistent execution fence identity unavailable")
     path = os.path.join(_hub.STATE_DIR, "execution-used-" + execution_id)
     try:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -77,7 +82,8 @@ def consume_grant(payload, grant, *, operation="patch"):
     with os.fdopen(fd, "w", encoding="utf-8") as receipt:
         json.dump({"execution_id": execution_id, "agent_id": body["agent_id"],
                    "payload_sha256": body["payload_sha256"],
-                   "grant_sha256": hashlib.sha256(canonical(body)).hexdigest()}, receipt)
+                   "grant_sha256": hashlib.sha256(canonical(body)).hexdigest(),
+                   "fence_id": fence["fence_id"], "boot_id": fence.get("boot_id")}, receipt)
         receipt.flush()
         os.fsync(receipt.fileno())
     _hub._sync_execution_directory()
@@ -139,4 +145,10 @@ def read_execution_result(execution_id):
             or result["success"] != (result["state"] == "success")):
         raise ValueError("Invalid execution outcome")
     result["host_fenced"] = os.path.lexists(os.path.join(_hub.STATE_DIR, "patch-execution.active"))
+    from .execution_reconciliation import reconciliation_challenge
+    if result["host_fenced"]:
+        try:
+            result["reconciliation_challenge"] = reconciliation_challenge(execution_id)
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
     return result

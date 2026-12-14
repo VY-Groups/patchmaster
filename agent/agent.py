@@ -656,6 +656,18 @@ def _release_execution_fence(path):
     _sync_execution_directory()
 
 
+def _kernel_boot_id():
+    """Linux kernel identity, not wall-clock or process start time."""
+    if IS_WINDOWS:
+        # Windows needs native boot identity acceptance before fence recovery.
+        return None
+    try:
+        with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as handle:
+            return str(uuid.UUID(handle.read().strip()))
+    except (OSError, ValueError):
+        return None
+
+
 def _claim_patch_execution(job_type="patch"):
     """Exclusive persistent crash fence shared by agent workers.
 
@@ -666,7 +678,8 @@ def _claim_patch_execution(job_type="patch"):
     path = os.path.join(STATE_DIR, "patch-execution.active")
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as marker:
-        json.dump({"started_at": time.time(), "pid": os.getpid(), "job_type": job_type}, marker)
+        json.dump({"started_at": time.time(), "pid": os.getpid(), "job_type": job_type,
+                   "fence_id": uuid.uuid4().hex, "boot_id": _kernel_boot_id()}, marker)
         marker.flush()
         os.fsync(marker.fileno())
     _sync_execution_directory()

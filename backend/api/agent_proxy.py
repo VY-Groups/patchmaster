@@ -853,6 +853,47 @@ async def proxy_execution_result(
         raise HTTPException(502, "Execution evidence unavailable; do not redispatch") from None
 
 
+@router.post("/{host_ip}/patch/executions/{execution_id}/reconcile")
+async def proxy_reconcile_execution(
+    host_ip: str,
+    execution_id: str,
+    body: dict,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(require_role(UserRole.admin)),
+):
+    from execution_authority import trusted_agent_transport
+    from models.db_models.patching import DirectExecution
+
+    if not _is_valid_ip(host_ip) or not re.fullmatch(r"[0-9a-f]{32}", execution_id):
+        raise HTTPException(422, "Invalid execution identity")
+    admission = await db.get(DirectExecution, execution_id)
+    if admission is None:
+        raise HTTPException(404, "Execution not reserved")
+    host = await db.get(Host, admission.host_id)
+    if (host is None or host.ip != host_ip or host.agent_id != admission.agent_id
+            or host.tenant_id != admission.tenant_id):
+        raise HTTPException(409, "Registered execution identity changed")
+    attestation = body.get("body")
+    challenge = attestation.get("challenge") if isinstance(attestation, dict) else None
+    if (not isinstance(challenge, dict) or challenge.get("execution_id") != execution_id
+            or challenge.get("agent_id") != admission.agent_id
+            or challenge.get("payload_sha256") != admission.payload_sha256):
+        raise HTTPException(422, "Reconciliation scope does not match controller admission")
+    try:
+        origin, tls, headers = trusted_agent_transport(host)
+        async with httpx.AsyncClient(timeout=30.0, verify=tls,
+                                     follow_redirects=False, trust_env=False) as client:
+            response = await client.post(origin + "/job/executions/" + execution_id + "/reconcile",
+                                         headers=headers, json=body)
+        result = response.json()
+        if (response.status_code != 200 or not isinstance(result, dict)
+                or result.get("execution_id") != execution_id or result.get("reconciled") is not True):
+            raise HTTPException(409, "Reconciliation refused or uncertain; inspect execution evidence")
+        return result
+    except (httpx.HTTPError, ValueError):
+        raise HTTPException(502, "Reconciliation outcome unavailable; do not redispatch") from None
+
+
 # --- Offline ---
 @router.get("/{host_ip}/offline/list")
 async def proxy_offline_list(

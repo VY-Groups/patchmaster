@@ -41,11 +41,8 @@ def job_status():
     return jsonify(_hub.JOB_STATUS)
 
 
-@_hub.app.route("/job/executions/<execution_id>")
-@_hub._require_auth
-def execution_result(execution_id):
-    """Only the registered host token can read correlated execution evidence."""
-    from .execution_authorization import read_execution_result
+def _registered_execution_token_error():
+    """Global token is not sufficient for signed execution evidence."""
     try:
         with open(os.path.join(_hub.STATE_DIR, "token"), encoding="utf-8") as handle:
             token = handle.read().strip()
@@ -55,6 +52,17 @@ def execution_result(execution_id):
     if not token or not hmac.compare_digest(provided.encode("utf-8"),
                                             ("Bearer " + token).encode("utf-8")):
         return jsonify({"error": "Registered host token required"}), 403
+    return None
+
+
+@_hub.app.route("/job/executions/<execution_id>")
+@_hub._require_auth
+def execution_result(execution_id):
+    """Only the registered host token can read correlated execution evidence."""
+    from .execution_authorization import read_execution_result
+    error = _registered_execution_token_error()
+    if error is not None:
+        return error
     try:
         with _hub._JOB_ADMISSION_LOCK:
             result = read_execution_result(execution_id)
@@ -63,6 +71,17 @@ def execution_result(execution_id):
         return jsonify({"error": "Execution not observed"}), 404
     except (OSError, ValueError, TypeError, AttributeError):
         return jsonify({"error": "Execution evidence unavailable"}), 409
+
+
+@_hub.app.route("/job/executions/<execution_id>/reconcile", methods=["POST"])
+@_hub._require_auth
+def reconcile_execution(execution_id):
+    from .execution_reconciliation import reconcile_after_reboot
+    error = _registered_execution_token_error()
+    if error is not None:
+        return error
+    result, status = reconcile_after_reboot(execution_id, request.get_json(silent=True))
+    return jsonify(result), status
 
 
 @_hub.app.route("/job/reset", methods=["POST"])

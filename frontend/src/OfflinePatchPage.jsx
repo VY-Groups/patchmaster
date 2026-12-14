@@ -343,7 +343,7 @@ export function OfflinePatchPage({ hosts, allowedOS = 'all', channelTitle = 'Off
               <label className="toggle-option"><input type="checkbox" checked={autoRollback} onChange={e => setAutoRollback(e.target.checked)} /> Auto-Rollback</label>
             </div>
             <div style={{ marginTop: 16 }}>
-              <button className="btn btn-lg btn-success" onClick={installOffline} disabled={loading || offlinePkgs.length === 0 || (jobId && jobStatus?.status === 'running')}>
+              <button className="btn btn-lg btn-success" onClick={installOffline} disabled title="Use the independently signed artifact execution panel">
                 {jobId && jobStatus?.status === 'running' ? 'Installing...' : `Install ${selectedFiles.length || 'All'} Package(s)`}
               </button>
             </div>

@@ -110,3 +110,19 @@ substitute for controller-side reconciliation. The legacy unsigned
 download-and-install UI is not enabled for mutation. Offline manifests
 are imported from an independent authority, not generated from the
 operator's arbitrary file selection.
+
+
+## Independently attested post-reboot fence reconciliation
+
+New signed executions bind their admission to a unique durable fence ID and
+Linux kernel boot ID. After a different actual boot, an authenticated
+execution read can expose a reconciliation challenge. A separate independent
+verifier key (PM_AGENT_RECONCILIATION_PUBLIC_KEY) must sign that exact challenge,
+a report digest and affirmative quiescence, inventory, service, data and
+recovery evidence checks. The controller admin forwards the attestation
+through /api/agent/{host_ip}/patch/executions/{id}/reconcile over verified
+HTTPS. The agent durably consumes the fence-specific attestation before
+releasing only the matched fence. It does not change historical execution
+success or execute another job. Same-boot recovery, legacy fences, Windows
+boot identity, actual verifier provisioning, and real reboot acceptance
+remain gated. An interrupted reconciliation requires manual review.
