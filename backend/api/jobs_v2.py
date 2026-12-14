@@ -14,7 +14,7 @@ import asyncio
 import os
 from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import select, func, desc
+from sqlalchemy import select, func, desc, true
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 from typing import List, Optional
@@ -64,6 +64,18 @@ class JobUpdate(BaseModel):
     output: Optional[str] = None
 
 
+def _job_scope(user: User):
+    # Users have no tenant membership field yet. Only the platform admin
+    # may see tenant-assigned hosts until explicit membership is implemented.
+    if user.role == UserRole.admin:
+        return true()
+    return PatchJob.host.has(Host.tenant_id.is_(None))
+
+
+def _host_scope(user: User):
+    return true() if user.role == UserRole.admin else Host.tenant_id.is_(None)
+
+
 def _job_to_out(job: PatchJob) -> dict:
     d = {c.name: getattr(job, c.name) for c in job.__table__.columns}
     d["action"] = job.action.value if job.action else ""
@@ -85,6 +97,7 @@ async def list_jobs(
     q = (
         select(PatchJob)
         .options(selectinload(PatchJob.host))
+        .where(_job_scope(user))
         .order_by(desc(PatchJob.created_at))
     )
     if status:
@@ -119,21 +132,21 @@ async def list_jobs(
 async def job_stats(
     db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)
 ):
-    total = await db.scalar(select(func.count(PatchJob.id)))
+    total = await db.scalar(select(func.count(PatchJob.id)).where(_job_scope(user)))
     running = await db.scalar(
-        select(func.count(PatchJob.id)).where(PatchJob.status == JobStatus.running)
+        select(func.count(PatchJob.id)).where(_job_scope(user)).where(PatchJob.status == JobStatus.running)
     )
     success = await db.scalar(
-        select(func.count(PatchJob.id)).where(PatchJob.status == JobStatus.success)
+        select(func.count(PatchJob.id)).where(_job_scope(user)).where(PatchJob.status == JobStatus.success)
     )
     failed = await db.scalar(
-        select(func.count(PatchJob.id)).where(PatchJob.status == JobStatus.failed)
+        select(func.count(PatchJob.id)).where(_job_scope(user)).where(PatchJob.status == JobStatus.failed)
     )
     pending = await db.scalar(
-        select(func.count(PatchJob.id)).where(PatchJob.status == JobStatus.pending)
+        select(func.count(PatchJob.id)).where(_job_scope(user)).where(PatchJob.status == JobStatus.pending)
     )
     rolled_back = await db.scalar(
-        select(func.count(PatchJob.id)).where(PatchJob.status == JobStatus.rolled_back)
+        select(func.count(PatchJob.id)).where(_job_scope(user)).where(PatchJob.status == JobStatus.rolled_back)
     )
     return {
         "total": total,
@@ -154,7 +167,7 @@ async def get_job(
     result = await db.execute(
         select(PatchJob)
         .options(selectinload(PatchJob.host))
-        .where(PatchJob.id == job_id)
+        .where(PatchJob.id == job_id, _job_scope(user))
     )
     job = result.scalar_one_or_none()
     if not job:
@@ -170,16 +183,20 @@ async def create_job(
 ):
     # Lock host row to prevent concurrent jobs on same host
     result = await db.execute(
-        select(Host).where(Host.id == body.host_id).with_for_update()
+        select(Host).where(Host.id == body.host_id, _host_scope(user)).with_for_update()
     )
     host = result.scalar_one_or_none()
     if not host:
         raise HTTPException(404, "Host not found")
     _ensure_patch_license_for_host(host)
+    try:
+        action = PatchAction(body.action)
+    except ValueError:
+        raise HTTPException(422, "Invalid patch action") from None
 
     job = PatchJob(
         host_id=body.host_id,
-        action=PatchAction(body.action),
+        action=action,
         status=JobStatus.pending,
         packages=body.packages,
         hold_packages=body.hold_packages,
@@ -207,10 +224,12 @@ async def delete_job(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(require_role(UserRole.admin)),
 ):
-    result = await db.execute(select(PatchJob).where(PatchJob.id == job_id))
+    result = await db.execute(select(PatchJob).where(PatchJob.id == job_id, _job_scope(user)).with_for_update())
     job = result.scalar_one_or_none()
     if not job:
         raise HTTPException(404, "Job not found")
+    if job.status in {JobStatus.pending, JobStatus.scheduled, JobStatus.running}:
+        raise HTTPException(409, "Active patch jobs cannot be deleted")
     await db.delete(job)
     await db.commit()
     return {"ok": True}
@@ -226,7 +245,7 @@ async def update_job(
     result = await db.execute(
         select(PatchJob)
         .options(selectinload(PatchJob.host))
-        .where(PatchJob.id == job_id)
+        .where(PatchJob.id == job_id, _job_scope(user))
         .with_for_update()
     )
     job = result.scalar_one_or_none()
@@ -285,6 +304,9 @@ async def update_job(
 def _ensure_patch_license_for_host(host: Host):
     """License gate per-OS patching."""
     license_info = get_license_info()
+    if not (license_info.get("valid") is True and license_info.get("activated") is True
+            and license_info.get("expired") is False):
+        raise HTTPException(403, "Active patching license required")
     features = set(license_info.get("features") or [])
     os_name = (host.os or "").lower()
     if "windows" in os_name:
@@ -305,51 +327,9 @@ async def get_job_status(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    # BUG-002 FIX: Acquire lock FIRST, then check age inside the lock
-    # This prevents race condition where multiple readers all see stale job
-    # and try to mark it failed simultaneously
-
-    # First, try to acquire lock on pending job
-    locked = await db.execute(
-        select(PatchJob)
-        .options(selectinload(PatchJob.host))
-        .where(PatchJob.id == job_id, PatchJob.status == JobStatus.pending)
-        .with_for_update(skip_locked=True)
-    )
-    locked_job = locked.scalar_one_or_none()
-
-    if locked_job:
-        # NOW check age inside the lock - only one request will get here
-        age_seconds = 0
-        if locked_job.created_at:
-            age_seconds = max(
-                int((_utcnow() - locked_job.created_at).total_seconds()), 0
-            )
-
-        if age_seconds >= 120:
-            # Mark as failed - we have exclusive lock
-            locked_job.status = JobStatus.failed
-            locked_job.completed_at = _utcnow()
-            base_out = (locked_job.output or "").strip()
-            extra = "Job remained pending for too long and was marked failed. Retry the operation."
-            locked_job.output = f"{base_out}\n{extra}" if base_out else extra
-            await db.commit()
-            await db.refresh(locked_job)
-            return _job_to_out(locked_job)
-        else:
-            # Job is pending but not stale yet
-            return _job_to_out(locked_job)
-
-    # Job is not pending (or someone else has the lock), fetch normally
-    result = await db.execute(
-        select(PatchJob)
-        .options(selectinload(PatchJob.host))
-        .where(PatchJob.id == job_id)
-    )
-    job = result.scalar_one_or_none()
-    if not job:
-        raise HTTPException(404, "Job not found")
-    return _job_to_out(job)
+    # Reading status must not change durable job state. The execution
+    # owner, not a polling UI, decides when a pending job has expired.
+    return await get_job(job_id, db=db, user=user)
 
 
 @router.post("/{job_id}/rollback", response_model=JobOut)
@@ -358,89 +338,16 @@ async def rollback_job(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(require_role(UserRole.admin, UserRole.operator)),
 ):
-    """Roll back a completed patch job by reverting to the pre-patch snapshot."""
-    import httpx
-
-    result = await db.execute(
-        select(PatchJob)
-        .options(selectinload(PatchJob.host))
-        .where(PatchJob.id == job_id)
-    )
-    job = result.scalar_one_or_none()
-    if not job:
+    """Refuse unbound rollback requests instead of guessing a snapshot name."""
+    job = (await db.execute(select(PatchJob).where(
+        PatchJob.id == job_id, _job_scope(user)
+    ))).scalar_one_or_none()
+    if job is None:
         raise HTTPException(404, "Job not found")
-    if job.status not in [JobStatus.success, JobStatus.failed]:
-        raise HTTPException(
-            400,
-            f"Cannot rollback a job with status '{job.status}'. Only success/failed jobs can be rolled back.",
-        )
-
-    host = job.host
-    if not host:
-        raise HTTPException(404, "Host not found for this job")
-
-    # Create a rollback job record
-    rollback_job = PatchJob(
-        host_id=host.id,
-        action=PatchAction.rollback,
-        status=JobStatus.running,
-        packages=job.packages,
-        dry_run=False,
-        auto_snapshot=False,
-        auto_rollback=False,
-        initiated_by=user.username,
-        output=f"Rolling back job #{job_id} on {host.hostname}...\n",
-        started_at=_utcnow(),
-    )
-    db.add(rollback_job)
-    await db.flush()
-    await db.refresh(rollback_job)
-
-    # Attempt snapshot rollback via agent
-    AGENT_PORT = int(os.getenv("AGENT_PORT", "8080"))
-    _global_agent_token = os.environ.get("AGENT_API_TOKEN", "").strip()
-    _host_token = (host.agent_token or "").strip() if host else ""
-    _token = _host_token or _global_agent_token
-    _auth_headers = {"Authorization": f"Bearer {_token}"} if _token else {}
-    try:
-        async with httpx.AsyncClient(timeout=60.0) as client:
-            r = await client.post(
-                f"http://{host.ip}:{AGENT_PORT}/snapshot/rollback",
-                json={"ref_job_id": job_id},
-                headers=_auth_headers,
-            )
-            result_data = r.json() if r.status_code == 200 else {"error": r.text}
-
-            # BUG-012 FIX: Check for Windows "not supported" error and provide clear message
-            agent_success = r.status_code == 200 and result_data.get("success", True)
-
-            # Check if Windows doesn't support snapshots
-            error_msg = str(result_data.get("error", "")).lower()
-            if "not supported" in error_msg:
-                rollback_job.status = JobStatus.failed
-                rollback_job.output += "\n\nSnapshot rollback is not supported on Windows. Use Windows System Restore or backup tools instead."
-            else:
-                rollback_job.status = (
-                    JobStatus.rolled_back if agent_success else JobStatus.failed
-                )
-                rollback_job.output += result_data.get("output", r.text or "Done")
-            rollback_job.result = result_data
-    except Exception as e:
-        rollback_job.status = JobStatus.failed
-        rollback_job.output += f"Rollback failed: {e}"
-        rollback_job.result = {"error": str(e)}
-
-    rollback_job.completed_at = _utcnow()
-    # Mark original job as rolled_back
-    job.status = JobStatus.rolled_back
-    await db.commit()
-    await db.refresh(rollback_job)
-    result2 = await db.execute(
-        select(PatchJob)
-        .options(selectinload(PatchJob.host))
-        .where(PatchJob.id == rollback_job.id)
-    )
-    return _job_to_out(result2.scalar_one())
+    # Legacy jobs do not carry a trusted pre-patch snapshot receipt or an
+    # independent recovery approval. A numeric job ID is not a restore point.
+    # Do not perform remote mutation or mark the source job as rolled back.
+    raise HTTPException(409, "Verified restore point and recovery authorization required")
 
 
 @router.websocket("/ws/job/{job_id}")
@@ -449,7 +356,8 @@ async def job_status_ws(websocket: WebSocket, job_id: str):
     # F5: job status streams host/patch data - authenticate like /api/notifications/ws.
     from api.notifications import _resolve_websocket_user
 
-    if not await _resolve_websocket_user(websocket):
+    user = await _resolve_websocket_user(websocket)
+    if not user:
         await websocket.close(code=4401)
         return
     if not job_id.isdigit():
@@ -463,13 +371,15 @@ async def job_status_ws(websocket: WebSocket, job_id: str):
                     result = await session.execute(
                         select(PatchJob)
                         .options(selectinload(PatchJob.host))
-                        .where(PatchJob.id == int(job_id))
+                        .where(PatchJob.id == int(job_id), _job_scope(user))
+                        .execution_options(populate_existing=True)
                     )
                     job = result.scalar_one_or_none()
                     if not job:
                         await websocket.send_json({"error": "Job not found"})
                         break
                     await websocket.send_json(_job_to_out(job))
+                    await session.commit()
                     if job.status in [
                         JobStatus.success,
                         JobStatus.failed,

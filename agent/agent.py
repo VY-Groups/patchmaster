@@ -763,9 +763,33 @@ def _restore_windows_backup_manifest(path, target_override=None):
         "attempts": attempts,
     }
 
+def _package_inventory_fingerprint(packages, windows=False):
+    """Canonical package/version multiset; incomplete observations are invalid."""
+    from collections import Counter
+
+    if not isinstance(packages, list) or not packages:
+        raise ValueError("Package inventory is empty or invalid")
+    entries = []
+    for package in packages:
+        if not isinstance(package, dict):
+            raise ValueError("Invalid package inventory entry")
+        identity = _windows_package_identity(package) if windows else package.get("name")
+        version = package.get("version")
+        if not identity or not isinstance(version, str) or not version.strip():
+            raise ValueError("Package identity or version missing")
+        entries.append((identity, version.strip()))
+    return Counter(entries)
+
+
+def _verify_package_rollback(expected):
+    # Query fresh state after mutation. A zero exit code alone is insufficient.
+    actual = _package_inventory_fingerprint(pkg_mgr.list_installed(), windows=IS_WINDOWS)
+    return actual == expected
+
+
 def _rollback_snapshot(name):
     snap_dir = os.path.join(SNAPSHOT_DIR, name)
-    result = {"name": name, "success": False, "steps": []}
+    result = {"name": name, "success": False, "verified": False, "steps": []}
     if not os.path.isdir(snap_dir):
         result["error"] = f"Snapshot '{name}' not found"
         return result
@@ -786,6 +810,7 @@ def _rollback_snapshot(name):
         if os.path.exists(packages_file):
             with open(packages_file) as f:
                 old_pkgs = json.load(f)
+            expected = _package_inventory_fingerprint(old_pkgs, windows=IS_WINDOWS)
             if IS_WINDOWS:
                 current_pkgs = pkg_mgr.list_installed()
                 desired = {
@@ -838,11 +863,11 @@ def _rollback_snapshot(name):
                         )
 
                 result["warnings"] = warnings
-                result["success"] = failures == 0
-                if failures:
-                    result["error"] = (
-                        f"{failures} Windows package rollback action(s) failed"
-                    )
+                result["verified"] = failures == 0 and not warnings and _verify_package_rollback(expected)
+                result["success"] = result["verified"]
+                if not result["verified"]:
+                    result["error"] = "Windows package rollback did not verify the complete snapshot inventory"
+                record_job({"type": "rollback", **result})
                 return result
             # Build a list of "name=version" targets to downgrade/reinstall to snapshot state
             if isinstance(pkg_mgr, AptManager):
@@ -886,7 +911,14 @@ def _rollback_snapshot(name):
                     result["success"] = True
             else:
                 result["error"] = "Rollback not supported for this package manager"
+            if result["success"]:
+                result["verified"] = _verify_package_rollback(expected)
+                result["success"] = result["verified"]
+                if not result["verified"]:
+                    result["error"] = "Restored package inventory differs from snapshot"
     except Exception as e:
+        result["success"] = False
+        result["verified"] = False
         result["error"] = str(e)
     record_job({"type": "rollback", **result})
     return result
