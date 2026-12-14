@@ -73,3 +73,25 @@ def test_invalid_explicit_configuration_and_removed_key_fail_closed(keys, implem
 
 def test_packaged_implementations_are_identical():
     assert Path(controller.__file__).read_bytes() == Path(agent.__file__).read_bytes()
+
+
+def test_offline_provisioning_preflight_rejects_role_key_reuse():
+    import importlib.util
+
+    script = Path(__file__).resolve().parents[2] / "scripts" / "check_execution_trust.py"
+    spec = importlib.util.spec_from_file_location("check_execution_trust", script)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    rings = {}
+    for role in controller.ROLES:
+        key = Ed25519PrivateKey.generate()
+        rings[role.removesuffix("_PUBLIC_KEY") + "_KEYRING"] = [
+            {"public_key": encoded(key), "not_before": 100, "not_after": 2000, "state": "active"}
+        ]
+    manifest = {"agent_id": "fixture-host", "keyrings": rings}
+    assert len(module.validate_manifest(manifest, now=1100)["authority_fingerprints"]) == 4
+    roles = sorted(rings)
+    rings[roles[1]] = rings[roles[0]]
+    with pytest.raises(ValueError, match="reused"):
+        module.validate_manifest(manifest, now=1100)

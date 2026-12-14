@@ -31,8 +31,12 @@ def _keyring(role):
     name = role.removesuffix("_PUBLIC_KEY") + "_KEYRING"
     if name not in os.environ:
         return None
-    raw = os.environ[name]
-    if len(raw) > 4096:
+    return parse_keyring(os.environ[name])
+
+
+def parse_keyring(raw):
+    """Validate public-only configuration without changing live service state."""
+    if not isinstance(raw, str) or len(raw) > 4096:
         raise ValueError("Trust configuration too large")
     entries = json.loads(raw)
     if not isinstance(entries, list) or not 1 <= len(entries) <= 2:

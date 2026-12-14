@@ -164,3 +164,13 @@ Provision the keyring through protected service configuration on each
 affected controller/agent; stage coordinated service restarts during a
 maintenance window. This is bounded verification and signer selection,
 not automated fleet distribution or a production key rotation.
+
+
+Run python scripts/check_execution_trust.py <public-manifest.json> before
+deployment. The manifest contains agent_id and keyrings, where keyrings
+maps all four PM_AGENT_*_KEYRING names to the arrays described above.
+The preflight rejects duplicate authority keys across roles and keys
+outside their active validity window. Output contains public SHA-256
+fingerprints and times only. Compare them with the independently
+approved deployment record. This validates staged configuration, not
+a running service's identity or installed trust state.
