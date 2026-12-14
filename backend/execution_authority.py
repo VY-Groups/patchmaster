@@ -9,7 +9,8 @@ import ssl
 import time
 
 from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from trust_keys import verify_trusted_signature, validate_signing_key
 
 DOMAIN = b"PatchMaster/agent-patch-execution/v1\x00"
 ID = re.compile(r"[0-9a-f]{32}")
@@ -94,6 +95,7 @@ def signed_patch_request(host, request, *, requester_id):
     payload = dict(request)
     payload["dry_run"] = False
     issued = int(time.time())
+    validate_signing_key("PM_AGENT_EXECUTION_PUBLIC_KEY", key, now=issued)
     body = {"version": 1, "operation": "patch", "agent_id": identity,
             "execution_id": execution_id, "requester_id": requester_id,
             "payload_sha256": hashlib.sha256(_json(payload)).hexdigest(),
@@ -127,9 +129,9 @@ def _authorized_independent_request(host, request, *, requester_id, operation, f
                 or not body["issued_at"] <= int(time.time()) < body["expires_at"]
                 or not 0 < body["expires_at"] - body["issued_at"] <= 300):
             raise ValueError("Artifact authorization scope mismatch")
-        raw = base64.b64decode(os.environ.get(key_name, ""), validate=True)
-        Ed25519PublicKey.from_public_bytes(raw).verify(
-            base64.b64decode(grant["signature"], validate=True), canonical(body))
+        verify_trusted_signature(key_name, canonical(body),
+                                 base64.b64decode(grant["signature"], validate=True),
+                                 issued_at=body["issued_at"], now=int(time.time()))
     except (TypeError, ValueError, KeyError, InvalidSignature, AttributeError, OverflowError):
         raise ValueError("Independent artifact authorization required") from None
     origin, tls, headers = trusted_agent_transport(host)

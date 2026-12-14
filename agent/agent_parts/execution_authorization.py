@@ -8,6 +8,7 @@ import time
 import tempfile
 
 from . import _hub
+from .trust_keys import verify_trusted_signature
 
 DOMAIN = b"PatchMaster/agent-patch-execution/v1\x00"
 ID = re.compile(r"[0-9a-f]{32}")
@@ -26,7 +27,6 @@ def payload_hash(payload):
 def verified_grant(payload, grant, now=None, *, operation="patch"):
     try:
         from cryptography.exceptions import InvalidSignature
-        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
     except ImportError:
         return None
     try:
@@ -56,9 +56,8 @@ def verified_grant(payload, grant, now=None, *, operation="patch"):
         key_name = {"offline_install": "PM_AGENT_ARTIFACT_PUBLIC_KEY",
                     "backup_recovery": "PM_AGENT_RECOVERY_PUBLIC_KEY",
                     "patch": "PM_AGENT_EXECUTION_PUBLIC_KEY"}[operation]
-        key = base64.b64decode(os.environ.get(key_name, ""), validate=True)
         signature = base64.b64decode(grant["signature"], validate=True)
-        Ed25519PublicKey.from_public_bytes(key).verify(signature, canonical(body))
+        verify_trusted_signature(key_name, canonical(body), signature, issued_at=issued, now=clock)
         return body
     except (ValueError, TypeError, KeyError, InvalidSignature, OverflowError):
         return None

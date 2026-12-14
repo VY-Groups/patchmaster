@@ -7,6 +7,7 @@ import re
 import time
 
 from . import _hub
+from .trust_keys import verify_trusted_signature
 
 DOMAIN = b"PatchMaster/agent-package-recovery/v1\x00"
 HEX = re.compile(r"[0-9a-f]{64}")
@@ -22,7 +23,6 @@ def verified_authorization(name, authorization, now=None):
     """Return a verified body, never trust a key supplied by the requester."""
     try:
         from cryptography.exceptions import InvalidSignature
-        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
     except ImportError:
         return None
     try:
@@ -48,9 +48,9 @@ def verified_authorization(name, authorization, now=None):
         if (type(issued) is not int or type(expires) is not int
                 or not issued <= clock < expires or not 0 < expires - issued <= 300):
             return None
-        key = base64.b64decode(os.environ.get("PM_AGENT_RECOVERY_PUBLIC_KEY", ""), validate=True)
         signature = base64.b64decode(authorization["signature"], validate=True)
-        Ed25519PublicKey.from_public_bytes(key).verify(signature, canonical(body))
+        verify_trusted_signature("PM_AGENT_RECOVERY_PUBLIC_KEY", canonical(body), signature,
+                                 issued_at=issued, now=clock)
         return body
     except (TypeError, ValueError, KeyError, InvalidSignature, OverflowError):
         return None

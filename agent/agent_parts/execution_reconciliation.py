@@ -7,6 +7,7 @@ import re
 import time
 
 from . import _hub
+from .trust_keys import verify_trusted_signature
 
 DOMAIN = b"PatchMaster/agent-post-reboot-reconciliation/v1\x00"
 CHECKS = {"endpoint_quiescent", "package_inventory_verified", "service_health",
@@ -41,7 +42,6 @@ def reconciliation_challenge(execution_id):
 def verified_attestation(challenge, attestation, now=None):
     try:
         from cryptography.exceptions import InvalidSignature
-        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
     except ImportError:
         return False
     try:
@@ -64,9 +64,9 @@ def verified_attestation(challenge, attestation, now=None):
                 or not isinstance(checks, dict) or set(checks) != CHECKS
                 or any(value is not True for value in checks.values())):
             return False
-        key = base64.b64decode(os.environ.get("PM_AGENT_RECONCILIATION_PUBLIC_KEY", ""), validate=True)
-        Ed25519PublicKey.from_public_bytes(key).verify(
-            base64.b64decode(attestation["signature"], validate=True), canonical(body))
+        verify_trusted_signature("PM_AGENT_RECONCILIATION_PUBLIC_KEY", canonical(body),
+                                 base64.b64decode(attestation["signature"], validate=True),
+                                 issued_at=issued, now=clock)
         return True
     except (TypeError, ValueError, KeyError, InvalidSignature, OverflowError):
         return False

@@ -143,3 +143,24 @@ The result explicitly identifies isolated_artifact_copy, not database,
 service or full-system recovery. Backup workers share the execution fence.
 Automatic artifact transfer, real isolated target provisioning, database/VM
 restore and independent health acceptance remain separate gates.
+
+
+## Bounded signing-key rotation
+
+Each authority role may independently configure its operator-controlled
+PM_AGENT_EXECUTION_KEYRING, PM_AGENT_ARTIFACT_KEYRING,
+PM_AGENT_RECOVERY_KEYRING or PM_AGENT_RECONCILIATION_KEYRING JSON value.
+The schema is a list of one active and optionally one retiring public key,
+each with public_key (base64 raw Ed25519), not_before and not_after
+(Unix seconds), and state. A retiring key may verify only grants issued
+before active.not_before and only until its explicit expiry, no more than
+300 seconds after cutover. Remove a compromised key immediately; do not
+retain it for overlap. Invalid explicit configuration does not fall back
+to the legacy single key. With no keyring configured, the existing
+single-key contract is preserved. The direct controller signing seed
+must match the active execution key during explicit rotation.
+
+Provision the keyring through protected service configuration on each
+affected controller/agent; stage coordinated service restarts during a
+maintenance window. This is bounded verification and signer selection,
+not automated fleet distribution or a production key rotation.
