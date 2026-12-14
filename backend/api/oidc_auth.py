@@ -24,6 +24,8 @@ import logging
 import time
 from urllib.parse import urlsplit
 
+import httpx
+
 import jwt as pyjwt
 from datetime import timedelta
 from typing import Optional
@@ -73,7 +75,8 @@ def _https_url(value: str) -> str:
         parsed = urlsplit(value)
     except ValueError:
         raise HTTPException(503, "OIDC requires HTTPS provider endpoints") from None
-    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+    if (parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password
+            or parsed.fragment or any(ord(ch) < 33 for ch in value)):
         raise HTTPException(503, "OIDC requires HTTPS provider endpoints")
     return value
 
@@ -126,23 +129,46 @@ def _get_oauth_client():
     return client
 
 
+async def _provider_json(http: httpx.AsyncClient, endpoint: str, **kwargs) -> dict:
+    """Fetch a JSON object; malformed/provider failures must deny authentication."""
+    try:
+        response = await http.get(_https_url(endpoint), **kwargs)
+        response.raise_for_status()
+        data = response.json()
+        if not isinstance(data, dict):
+            raise ValueError("provider response must be an object")
+        return data
+    except (httpx.HTTPError, ValueError):
+        raise HTTPException(502, "OIDC provider response unavailable") from None
+
+
 def _map_role(claims: dict) -> str:
     """Map OIDC claims to a Patch-SecOps Solution role using OIDC_ROLE_MAP."""
-    if not OIDC_ROLE_MAP:
-        return OIDC_DEFAULT_ROLE
-
+    if OIDC_DEFAULT_ROLE not in {role.value for role in UserRole}:
+        raise HTTPException(503, "OIDC default role is invalid")
+    if not isinstance(OIDC_ROLE_MAP, dict):
+        raise HTTPException(503, "OIDC role mapping is invalid")
     user_groups = claims.get(OIDC_ROLE_CLAIM, [])
     if isinstance(user_groups, str):
         user_groups = [user_groups]
+    if not isinstance(user_groups, list) or not all(isinstance(g, str) for g in user_groups):
+        raise HTTPException(401, "OIDC role claim is invalid")
 
-    # Check roles in priority order (admin > operator > viewer)
+    # Validate all configured mappings, including lower-priority roles,
+    # before evaluating exact group membership.
+    normalized: dict[str, list[str]] = {}
+    for role, groups in OIDC_ROLE_MAP.items():
+        if role not in {r.value for r in UserRole}:
+            raise HTTPException(503, "OIDC role mapping is invalid")
+        if isinstance(groups, str):
+            groups = [groups]
+        if not isinstance(groups, list) or not all(isinstance(g, str) and g for g in groups):
+            raise HTTPException(503, "OIDC role mapping is invalid")
+        normalized[role] = groups
+
     for pm_role in ("admin", "operator", "auditor", "viewer"):
-        allowed_groups = OIDC_ROLE_MAP.get(pm_role, [])
-        if isinstance(allowed_groups, str):
-            allowed_groups = [allowed_groups]
-        if any(g in user_groups for g in allowed_groups):
+        if any(g in user_groups for g in normalized.get(pm_role, [])):
             return pm_role
-
     return OIDC_DEFAULT_ROLE
 
 
@@ -155,11 +181,8 @@ async def oidc_login(request: Request):
         raise HTTPException(503, "OIDC is not fully configured. Check server environment variables.")
 
     # Fetch OIDC discovery document to get authorization_endpoint
-    import httpx
-    async with httpx.AsyncClient(timeout=10) as http:
-        disc = await http.get(_https_url(OIDC_DISCOVERY_URL))
-        disc.raise_for_status()
-        disc_data = disc.json()
+    async with httpx.AsyncClient(timeout=10, follow_redirects=False) as http:
+        disc_data = await _provider_json(http, OIDC_DISCOVERY_URL)
 
     auth_endpoint = _https_url(disc_data.get("authorization_endpoint", ""))
     issuer = _https_url(disc_data.get("issuer", ""))
@@ -235,6 +258,26 @@ async def _resolve_user(db: AsyncSession, claims: dict, issuer: str) -> User:
     return user
 
 
+def _frontend_redirect() -> str:
+    """Return only a same-origin HTTPS frontend URL or local absolute path."""
+    value = OIDC_FRONTEND_REDIRECT or "/"
+    if any(ord(ch) < 33 for ch in value) or "\\" in value:
+        raise HTTPException(503, "OIDC frontend redirect is invalid")
+    try:
+        parsed = urlsplit(value)
+        if parsed.fragment:
+            raise ValueError()
+        if not parsed.scheme and not parsed.netloc and value.startswith("/") and not value.startswith("//"):
+            return value
+        _https_url(value)
+        callback = urlsplit(_https_url(OIDC_REDIRECT_URI))
+        if (parsed.hostname, parsed.port or 443) != (callback.hostname, callback.port or 443):
+            raise ValueError()
+        return value
+    except ValueError:
+        raise HTTPException(503, "OIDC frontend redirect is invalid") from None
+
+
 @router.get("/callback")
 async def oidc_callback(request: Request, code: str, state: str):
     """Handle the IdP callback, exchange code for tokens, and log in the user."""
@@ -249,11 +292,8 @@ async def oidc_callback(request: Request, code: str, state: str):
         raise HTTPException(400, "Invalid or expired OIDC state")
     nonce, _, expected_issuer, verifier = pending
 
-    import httpx
-    async with httpx.AsyncClient(timeout=15) as http:
-        disc = await http.get(_https_url(OIDC_DISCOVERY_URL))
-        disc.raise_for_status()
-        disc_data = disc.json()
+    async with httpx.AsyncClient(timeout=15, follow_redirects=False) as http:
+        disc_data = await _provider_json(http, OIDC_DISCOVERY_URL)
         issuer = _https_url(disc_data.get("issuer", ""))
         if issuer != expected_issuer:
             raise HTTPException(401, "OIDC provider identity changed")
@@ -264,13 +304,14 @@ async def oidc_callback(request: Request, code: str, state: str):
                 token_resp = await client.fetch_token(token_endpoint, code=code,
                                                       redirect_uri=_https_url(OIDC_REDIRECT_URI),
                                                       code_verifier=verifier)
-            keys = await http.get(jwks_uri)
-            keys.raise_for_status()
+            keys = await _provider_json(http, jwks_uri)
         except Exception:
             logger.warning("OIDC token exchange or key retrieval failed")
             raise HTTPException(502, "OIDC provider request failed") from None
 
-        claims = _verified_id_claims(token_resp.get("id_token", ""), keys.json(),
+        if not isinstance(token_resp, dict):
+            raise HTTPException(502, "OIDC token response unavailable")
+        claims = _verified_id_claims(token_resp.get("id_token", ""), keys,
                                      issuer, nonce)
         # A userinfo response may supply profile fields missing from the
         # signed ID token, but must identify the same authenticated subject.
@@ -279,10 +320,8 @@ async def oidc_callback(request: Request, code: str, state: str):
             access = token_resp.get("access_token")
             if endpoint and access:
                 try:
-                    ur = await http.get(_https_url(endpoint),
-                                       headers={"Authorization": f"Bearer {access}"})
-                    ur.raise_for_status()
-                    profile = ur.json()
+                    profile = await _provider_json(http, endpoint,
+                                                   headers={"Authorization": f"Bearer {access}"})
                     if profile.get("sub") != claims["sub"]:
                         raise HTTPException(401, "OIDC userinfo subject mismatch")
                     if profile.get("email_verified") is True:
@@ -296,6 +335,8 @@ async def oidc_callback(request: Request, code: str, state: str):
     email = claims.get("email")
     if not isinstance(email, str) or not email.strip() or claims.get("email_verified") is not True:
         raise HTTPException(401, "OIDC verified email required")
+    # Validate the return destination before creating any user or tokens.
+    frontend_url = _frontend_redirect()
     async with async_session() as db:
         user = await _resolve_user(db, claims, issuer)
         access_token = create_access_token({"sub": user.username, "role": user.role.value})
@@ -305,7 +346,6 @@ async def oidc_callback(request: Request, code: str, state: str):
         await db.commit()
 
     # Redirect to frontend with token in URL fragment (client reads it then clears URL)
-    frontend_url = OIDC_FRONTEND_REDIRECT or "/"
     redirect_url = f"{frontend_url}#sso_token={access_token}&refresh={raw_refresh}"
     response = RedirectResponse(redirect_url)
     response.delete_cookie(_STATE_COOKIE, path="/api/auth/oidc", secure=True, httponly=True, samesite="lax")
