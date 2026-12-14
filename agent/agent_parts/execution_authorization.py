@@ -41,7 +41,7 @@ def verified_grant(payload, grant, now=None, *, operation="patch"):
         identity = os.environ.get("PM_AGENT_EXECUTION_ID", "")
         if (not identity or body["agent_id"] != identity
                 or type(body["version"]) is not int or body["version"] != 1
-                or operation not in ("patch", "offline_install")
+                or operation not in ("patch", "offline_install", "backup_recovery")
                 or body["operation"] != operation
                 or type(body["requester_id"]) is not int or body["requester_id"] <= 0
                 or not isinstance(body["execution_id"], str) or not ID.fullmatch(body["execution_id"])
@@ -53,8 +53,9 @@ def verified_grant(payload, grant, now=None, *, operation="patch"):
         if (type(issued) is not int or type(expiry) is not int
                 or not issued <= clock < expiry or not 0 < expiry - issued <= 300):
             return None
-        key_name = ("PM_AGENT_ARTIFACT_PUBLIC_KEY" if operation == "offline_install"
-                    else "PM_AGENT_EXECUTION_PUBLIC_KEY")
+        key_name = {"offline_install": "PM_AGENT_ARTIFACT_PUBLIC_KEY",
+                    "backup_recovery": "PM_AGENT_RECOVERY_PUBLIC_KEY",
+                    "patch": "PM_AGENT_EXECUTION_PUBLIC_KEY"}[operation]
         key = base64.b64decode(os.environ.get(key_name, ""), validate=True)
         signature = base64.b64decode(grant["signature"], validate=True)
         Ed25519PublicKey.from_public_bytes(key).verify(signature, canonical(body))
@@ -115,6 +116,12 @@ def persist_execution_result(execution_id, state, result):
                "rollback_verified": isinstance(result.get("rollback"), dict)
                                     and result["rollback"].get("verified") is True
                                     and result["rollback"].get("success") is True}
+    if (result.get("recovery_scope") == "isolated_artifact_copy"
+            and result.get("artifact_verified") is True and state == "success"
+            and isinstance(result.get("artifact_sha256"), str)
+            and re.fullmatch(r"[0-9a-f]{64}", result["artifact_sha256"])):
+        receipt.update(recovery_scope="isolated_artifact_copy", artifact_verified=True,
+                       artifact_sha256=result["artifact_sha256"])
     fd, temporary = tempfile.mkstemp(prefix=".execution-result-", dir=_hub.STATE_DIR)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:

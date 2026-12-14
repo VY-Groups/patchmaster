@@ -104,11 +104,11 @@ def signed_patch_request(host, request, *, requester_id):
     return payload, origin + "/patch/execute", tls, headers
 
 
-def authorized_offline_request(host, request, *, requester_id):
-    """Forward only an independently signed artifact manifest, never sign uploads."""
+def _authorized_independent_request(host, request, *, requester_id, operation, fields, key_name, endpoint):
+    """Forward only independently authorized content; never sign arbitrary uploads."""
     try:
-        if not isinstance(request, dict) or set(request) != {"execution_id", "artifacts", "authorization"}:
-            raise ValueError("Explicit artifact authorization required")
+        if not isinstance(request, dict) or set(request) != fields | {"authorization"}:
+            raise ValueError("Explicit independent authorization required")
         payload = {key: value for key, value in request.items() if key != "authorization"}
         grant = request["authorization"]
         body = grant["body"]
@@ -118,7 +118,7 @@ def authorized_offline_request(host, request, *, requester_id):
         }:
             raise ValueError("Invalid artifact authorization")
         if (type(body["version"]) is not int or body["version"] != 1
-                or body["operation"] != "offline_install" or body["agent_id"] != host.agent_id
+                or body["operation"] != operation or body["agent_id"] != host.agent_id
                 or not isinstance(payload["execution_id"], str) or not ID.fullmatch(payload["execution_id"])
                 or body["execution_id"] != payload["execution_id"]
                 or type(body["requester_id"]) is not int or body["requester_id"] != requester_id
@@ -127,10 +127,26 @@ def authorized_offline_request(host, request, *, requester_id):
                 or not body["issued_at"] <= int(time.time()) < body["expires_at"]
                 or not 0 < body["expires_at"] - body["issued_at"] <= 300):
             raise ValueError("Artifact authorization scope mismatch")
-        raw = base64.b64decode(os.environ.get("PM_AGENT_ARTIFACT_PUBLIC_KEY", ""), validate=True)
+        raw = base64.b64decode(os.environ.get(key_name, ""), validate=True)
         Ed25519PublicKey.from_public_bytes(raw).verify(
             base64.b64decode(grant["signature"], validate=True), canonical(body))
     except (TypeError, ValueError, KeyError, InvalidSignature, AttributeError, OverflowError):
         raise ValueError("Independent artifact authorization required") from None
     origin, tls, headers = trusted_agent_transport(host)
-    return request, origin + "/offline/install", tls, headers
+    return request, origin + endpoint, tls, headers
+
+
+def authorized_offline_request(host, request, *, requester_id):
+    return _authorized_independent_request(
+        host, request, requester_id=requester_id, operation="offline_install",
+        fields={"execution_id", "artifacts"}, key_name="PM_AGENT_ARTIFACT_PUBLIC_KEY",
+        endpoint="/offline/install",
+    )
+
+
+def authorized_backup_request(host, request, *, requester_id):
+    return _authorized_independent_request(
+        host, request, requester_id=requester_id, operation="backup_recovery",
+        fields={"execution_id", "config_id", "backup_log_id", "artifact"},
+        key_name="PM_AGENT_RECOVERY_PUBLIC_KEY", endpoint="/backup/restore",
+    )

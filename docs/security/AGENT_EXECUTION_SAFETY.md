@@ -126,3 +126,20 @@ releasing only the matched fence. It does not change historical execution
 success or execute another job. Same-boot recovery, legacy fences, Windows
 boot identity, actual verifier provisioning, and real reboot acceptance
 remain gated. An interrupted reconciliation requires manual review.
+
+
+## Signed isolated backup artifact recovery
+
+The old arbitrary-path live backup restore endpoint is no longer admitted.
+An administrator must select a successful explicit backup log and submit an
+independently signed backup_recovery grant containing config/log IDs, stable
+execution ID and the exact file name, size and digest. Controller reservation
+and verified HTTPS are required; agent verifies with PM_AGENT_RECOVERY_PUBLIC_KEY.
+Provision disjoint protected PM_AGENT_BACKUP_RECOVERY_INBOX and
+PM_AGENT_BACKUP_RECOVERY_OUTPUT directories on the endpoint. Recovery copies
+only verified bytes into a new execution-specific directory, then verifies
+the published file; it never extracts archives or overwrites live paths.
+The result explicitly identifies isolated_artifact_copy, not database,
+service or full-system recovery. Backup workers share the execution fence.
+Automatic artifact transfer, real isolated target provisioning, database/VM
+restore and independent health acceptance remain separate gates.
