@@ -16,6 +16,8 @@ Required environment variables:
   OIDC_ROLE_MAP={"admin":["pm-admins"],"operator":["pm-ops"]}   (optional JSON mapping)
 """
 import os
+import hashlib
+import base64
 import json
 import secrets
 import logging
@@ -28,12 +30,13 @@ from typing import Optional
 
 from fastapi import APIRouter, HTTPException, Request, status
 from fastapi.responses import RedirectResponse
-from sqlalchemy import select
+from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.exc import IntegrityError
 
 from database import async_session
 from models.db_models import User, UserRole
-from auth import create_access_token, create_refresh_token
+from auth import create_access_token, create_refresh_token, hash_password
 
 logger = logging.getLogger("patchmaster.oidc")
 
@@ -57,14 +60,19 @@ except Exception:
 router = APIRouter(prefix="/api/auth/oidc", tags=["oidc-sso"])
 
 # In-memory state store (use Redis in HA deployments)
-_STATE_STORE: dict[str, tuple[str, float]] = {}
+_STATE_STORE: dict[str, tuple[str, float, str, str]] = {}
 _STATE_TTL = 300
 _STATE_LIMIT = 4096
 _STATE_COOKIE = "pm_oidc_state"
 
 
 def _https_url(value: str) -> str:
-    parsed = urlsplit(value or "")
+    if not isinstance(value, str):
+        raise HTTPException(503, "OIDC requires HTTPS provider endpoints")
+    try:
+        parsed = urlsplit(value)
+    except ValueError:
+        raise HTTPException(503, "OIDC requires HTTPS provider endpoints") from None
     if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
         raise HTTPException(503, "OIDC requires HTTPS provider endpoints")
     return value
@@ -154,25 +162,77 @@ async def oidc_login(request: Request):
         disc_data = disc.json()
 
     auth_endpoint = _https_url(disc_data.get("authorization_endpoint", ""))
-    _https_url(disc_data.get("issuer", ""))
+    issuer = _https_url(disc_data.get("issuer", ""))
     _https_url(OIDC_REDIRECT_URI)
 
     now = time.monotonic()
-    for old_state, (_, expiry) in list(_STATE_STORE.items()):
+    for old_state, (_, expiry, _, _) in list(_STATE_STORE.items()):
         if expiry <= now:
             del _STATE_STORE[old_state]
     if len(_STATE_STORE) >= _STATE_LIMIT:
         raise HTTPException(503, "OIDC login capacity exceeded")
     state = secrets.token_urlsafe(32)
     nonce = secrets.token_urlsafe(32)
+    verifier = secrets.token_urlsafe(48)
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
     async with _get_oauth_client() as client:
-        uri, _ = client.create_authorization_url(auth_endpoint, state=state, nonce=nonce)
-    _STATE_STORE[state] = (nonce, now + _STATE_TTL)
+        uri, _ = client.create_authorization_url(auth_endpoint, state=state, nonce=nonce,
+                                                 code_challenge=challenge, code_challenge_method="S256")
+    _STATE_STORE[state] = (nonce, now + _STATE_TTL, issuer, verifier)
     response = RedirectResponse(uri)
     response.set_cookie(_STATE_COOKIE, state, max_age=_STATE_TTL,
                         secure=True, httponly=True, samesite="lax",
                         path="/api/auth/oidc")
     return response
+
+
+def _identity_digest(issuer: str, subject: str) -> str:
+    return hashlib.sha256(json.dumps([issuer, subject], separators=(",", ":"),
+                                     ensure_ascii=False).encode()).hexdigest()
+
+
+async def _resolve_user(db: AsyncSession, claims: dict, issuer: str) -> User:
+    """Never link or change an existing account merely by matching email."""
+    email = claims["email"].strip().lower()
+    if len(email) > 255:
+        raise HTTPException(401, "OIDC email is invalid")
+    identity = _identity_digest(issuer, claims["sub"])
+    role = UserRole(_map_role(claims))
+    given_name = str(claims.get("given_name") or claims.get("name") or "")[:200]
+    user = (await db.execute(select(User).where(
+        User.oidc_identity == identity).with_for_update())).scalar_one_or_none()
+    if user is not None:
+        if not user.is_active:
+            raise HTTPException(403, "Your account has been disabled. Contact your administrator.")
+        # Email changes require an explicit administrator migration. Do not
+        # silently change recovery addresses or link another local account.
+        if user.email.strip().lower() != email:
+            raise HTTPException(409, "OIDC email changed; administrator action required")
+        user.role = role
+        if given_name:
+            user.full_name = given_name
+        return user
+
+    existing = (await db.execute(select(User).where(
+        func.lower(User.email) == email))).scalar_one_or_none()
+    if existing is not None:
+        raise HTTPException(409, "Existing account requires administrator identity enrollment")
+
+    username = "sso_" + identity
+    # Unique username and identity indexes protect concurrent first logins.
+    # Random password is hashed through the normal application verifier.
+    user = User(username=username, email=email,
+                hashed_password=hash_password(secrets.token_urlsafe(48)),
+                full_name=given_name, role=role, is_active=True,
+                oidc_identity=identity)
+    db.add(user)
+    try:
+        await db.flush()
+    except IntegrityError:
+        await db.rollback()
+        raise HTTPException(409, "OIDC account enrollment conflict; retry login") from None
+    logger.info("OIDC: enrolled identity for user id=%s", user.id)
+    return user
 
 
 @router.get("/callback")
@@ -187,7 +247,7 @@ async def oidc_callback(request: Request, code: str, state: str):
     pending = _STATE_STORE.pop(state, None)
     if pending is None or pending[1] <= time.monotonic():
         raise HTTPException(400, "Invalid or expired OIDC state")
-    nonce = pending[0]
+    nonce, _, expected_issuer, verifier = pending
 
     import httpx
     async with httpx.AsyncClient(timeout=15) as http:
@@ -195,12 +255,15 @@ async def oidc_callback(request: Request, code: str, state: str):
         disc.raise_for_status()
         disc_data = disc.json()
         issuer = _https_url(disc_data.get("issuer", ""))
+        if issuer != expected_issuer:
+            raise HTTPException(401, "OIDC provider identity changed")
         token_endpoint = _https_url(disc_data.get("token_endpoint", ""))
         jwks_uri = _https_url(disc_data.get("jwks_uri", ""))
         try:
             async with _get_oauth_client() as client:
                 token_resp = await client.fetch_token(token_endpoint, code=code,
-                                                      redirect_uri=_https_url(OIDC_REDIRECT_URI))
+                                                      redirect_uri=_https_url(OIDC_REDIRECT_URI),
+                                                      code_verifier=verifier)
             keys = await http.get(jwks_uri)
             keys.raise_for_status()
         except Exception:
@@ -233,49 +296,8 @@ async def oidc_callback(request: Request, code: str, state: str):
     email = claims.get("email")
     if not isinstance(email, str) or not email.strip() or claims.get("email_verified") is not True:
         raise HTTPException(401, "OIDC verified email required")
-    given_name = claims.get("given_name") or claims.get("name") or ""
-    sub = claims["sub"]
-
-    # Map to Patch-SecOps Solution role
-    pm_role = _map_role(claims)
-
-    # Upsert user in DB
     async with async_session() as db:
-        result = await db.execute(select(User).where(User.email == email))
-        user = result.scalar_one_or_none()
-
-        if not user:
-            # Auto-provision on first SSO login
-            import re
-            username_base = re.sub(r"[^a-z0-9_]", "", email.split("@")[0].lower()) or f"sso_{sub[:12]}"
-            # Ensure unique username
-            existing = await db.execute(select(User).where(User.username == username_base))
-            if existing.scalar_one_or_none():
-                username_base = f"{username_base}_{secrets.token_hex(3)}"
-
-            import hashlib
-            dummy_pw = hashlib.sha256(os.urandom(32)).hexdigest()  # unusable password
-
-            user = User(
-                username=username_base,
-                email=email or f"{sub}@sso.local",
-                hashed_password=dummy_pw,
-                full_name=given_name,
-                role=UserRole(pm_role),
-                is_active=True,
-            )
-            db.add(user)
-            await db.flush()
-            logger.info("OIDC: Auto-provisioned user '%s' with role '%s'", user.username, pm_role)
-        else:
-            # Update role on each login (tracks IdP group changes)
-            user.role = UserRole(pm_role)
-            if given_name:
-                user.full_name = given_name
-
-        if not user.is_active:
-            raise HTTPException(403, "Your account has been disabled. Contact your administrator.")
-
+        user = await _resolve_user(db, claims, issuer)
         access_token = create_access_token({"sub": user.username, "role": user.role.value})
         client_ip = request.client.host if request.client else ""
         ua = request.headers.get("User-Agent", "")[:512]
