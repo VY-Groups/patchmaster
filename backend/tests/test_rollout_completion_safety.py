@@ -146,3 +146,59 @@ def test_lock_execution_hosts_requires_license(monkeypatch):
                         MagicMock(side_effect=HTTPException(403, "invalid license")))
     with pytest.raises(HTTPException):
         asyncio.run(rr._lock_execution_hosts(db, [host]))
+
+
+@pytest.mark.parametrize("bad_post", [
+    [{"type": "not-a-real-gate"}], [{"type": []}], "not-a-list",
+    [{"type": "host_reachable", "timeout_seconds": 0}],
+])
+def test_invalid_post_gate_prevents_any_job_admission(monkeypatch, bad_post):
+    policy = SimpleNamespace(
+        id=1, is_enabled=True, target_os_family="linux", guardrails={},
+        rings=[{"name": "canary"}, {"name": "later", "gates": {"post": bad_post}}],
+        rollout_config={"gates": {"pre": [{"type": "host_reachable"}]}},
+    )
+    run = SimpleNamespace(
+        id=1, policy_id=1, dry_run=False, queue_job_id="claim", dispatch_state="active",
+        status=RingRolloutStatus.pending, summary={},
+        request_payload={"policy_digest": rr._policy_digest(policy)},
+    )
+    session = AsyncMock()
+    session.get.side_effect = [run, policy]
+    session.add = MagicMock()
+    cm = MagicMock()
+    cm.__aenter__ = AsyncMock(return_value=session)
+    cm.__aexit__ = AsyncMock(return_value=None)
+    monkeypatch.setattr(rr, "async_session", lambda: cm)
+    resolve = AsyncMock()
+    monkeypatch.setattr(rr, "_resolve_ring_hosts", resolve)
+    result = asyncio.run(rr._execute_rollout_run(1, claim_id="claim"))
+    assert result["error"] == "invalid_gate_configuration"
+    assert run.status == RingRolloutStatus.held
+    session.add.assert_not_called()
+    session.flush.assert_not_awaited()
+    resolve.assert_not_awaited()
+    session.commit.assert_awaited_once()
+
+
+def test_invalid_global_post_gate_cannot_be_hidden_by_ring_override():
+    with pytest.raises(ValueError):
+        rr._validate_rollout_gates(
+            {"gates": {"post": [{"type": "unknown"}]}},
+            [{"gates": {"post": []}}],
+        )
+
+
+def test_launch_rejects_invalid_gate_before_persisting_dispatch():
+    db = AsyncMock()
+    db.add = MagicMock()
+    db.get.return_value = SimpleNamespace(
+        is_enabled=True, rings=[{"name": "canary"}],
+        rollout_config={"gates": {"post": [{"type": "unknown"}]}},
+    )
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(rr.launch_rollout(1, rr.RingRolloutLaunchRequest(), None, db, None))
+    assert exc.value.status_code == 422
+    db.add.assert_not_called()
+    db.flush.assert_not_awaited()
+    db.commit.assert_not_awaited()

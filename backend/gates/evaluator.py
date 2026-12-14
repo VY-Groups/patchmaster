@@ -24,7 +24,8 @@ def parse_gates(obj: Any, phase: str = "pre", ring: Any = None) -> list[GateDefi
         raise ValueError("gate phase must be a list")
     definitions = []
     for entry in chosen:
-        if not isinstance(entry, dict) or entry.get("type") not in GATE_CHECKERS:
+        if (not isinstance(entry, dict) or not isinstance(entry.get("type"), str)
+                or entry["type"] not in GATE_CHECKERS):
             raise ValueError("unknown or malformed gate definition")
         if entry.get("severity", "required") not in {"required", "advisory"}:
             raise ValueError("invalid gate severity")

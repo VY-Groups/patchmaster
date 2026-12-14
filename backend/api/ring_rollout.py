@@ -116,6 +116,23 @@ def _policy_default_rings() -> list[dict[str, Any]]:
     ]
 
 
+def _validate_rollout_gates(config: Any, rings: Any) -> None:
+    """Validate both phases of every ring before approval or job admission."""
+    if not isinstance(rings, list) or any(not isinstance(ring, dict) for ring in rings):
+        raise ValueError("invalid rollout rings")
+    for phase in ("pre", "post"):
+        parse_gates(config, phase=phase)
+        for ring in rings:
+            parse_gates(config, phase=phase, ring=ring)
+
+
+def _require_valid_rollout_gates(config: Any, rings: Any) -> None:
+    try:
+        _validate_rollout_gates(config, rings)
+    except ValueError:
+        raise HTTPException(status_code=422, detail="Invalid rollout gate configuration") from None
+
+
 def _serialize_run(run: RingRolloutRun) -> RingRolloutRunOut:
     return RingRolloutRunOut(
         id=run.id,
@@ -436,9 +453,17 @@ async def _execute_rollout_run(run_id: int, *, claim_id: str | None = None) -> d
             await session.commit()
             return {"status": "hold", "run_id": run_id, "error": "policy_changed_or_unpinned"}
 
-        rings = list(policy.rings or _policy_default_rings())
+        rings = policy.rings if policy.rings is not None and policy.rings != [] else _policy_default_rings()
+        rollout_config = policy.rollout_config if policy.rollout_config is not None else {}
+        try:
+            _validate_rollout_gates(rollout_config, rings)
+        except ValueError:
+            run.status = RingRolloutStatus.held
+            run.completed_at = _utcnow()
+            run.summary = {**(run.summary or {}), "error": "invalid_gate_configuration"}
+            await session.commit()
+            return {"status": "hold", "run_id": run_id, "error": "invalid_gate_configuration"}
         guardrails = dict(policy.guardrails or {})
-        rollout_config = dict(policy.rollout_config or {})
         restore_drill_cfg = rollout_config.get("restore_drill") if isinstance(rollout_config.get("restore_drill"), dict) else {}
         gates_cfg = rollout_config.get("gates") if isinstance(rollout_config.get("gates"), dict) else {}
         on_gate_failure = str((gates_cfg or {}).get("on_failure") or rollout_config.get("on_gate_failure") or "hold")
@@ -850,6 +875,7 @@ async def create_rollout_policy(
     name = body.name.strip()
     if not name:
         raise HTTPException(status_code=400, detail="Policy name is required")
+    _require_valid_rollout_gates(body.rollout_config, body.rings or _policy_default_rings())
     exists = (await db.execute(select(RingRolloutPolicy).where(RingRolloutPolicy.name == name))).scalar_one_or_none()
     if exists:
         raise HTTPException(status_code=409, detail="Policy name already exists")
@@ -887,6 +913,10 @@ async def update_rollout_policy(
     policy = await db.get(RingRolloutPolicy, policy_id)
     if not policy:
         raise HTTPException(status_code=404, detail="Rollout policy not found")
+    proposed_config = body.rollout_config if body.rollout_config is not None else policy.rollout_config
+    proposed_rings = body.rings if body.rings is not None else policy.rings
+    _require_valid_rollout_gates(proposed_config if proposed_config is not None else {},
+                                _policy_default_rings() if proposed_rings is None or proposed_rings == [] else proposed_rings)
     if body.name is not None:
         name = body.name.strip()
         if not name:
@@ -990,6 +1020,8 @@ async def launch_rollout(
         raise HTTPException(status_code=404, detail="Rollout policy not found")
     if not policy.is_enabled:
         raise HTTPException(status_code=409, detail="Rollout policy is disabled")
+    _require_valid_rollout_gates(policy.rollout_config if policy.rollout_config is not None else {},
+                                _policy_default_rings() if policy.rings is None or policy.rings == [] else policy.rings)
     action = _parse_action(body.action)
     run = RingRolloutRun(
         policy_id=policy.id,
@@ -1049,6 +1081,8 @@ async def approve_rollout_checkpoint(
     if (not policy or not policy.is_enabled or
             (run.request_payload or {}).get("policy_digest") != _policy_digest(policy)):
         raise HTTPException(status_code=409, detail="Rollout policy changed; launch a new run")
+    _require_valid_rollout_gates(policy.rollout_config if policy.rollout_config is not None else {},
+                                _policy_default_rings() if policy.rings is None or policy.rings == [] else policy.rings)
     ring_index = int(awaiting.get("ring_index", 0))
     scope = awaiting.get("scope")
     if not isinstance(scope, dict) or _scope_digest(scope) != awaiting.get("scope_digest"):

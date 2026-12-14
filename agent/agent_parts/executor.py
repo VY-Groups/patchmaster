@@ -175,7 +175,7 @@ def execute_patch():
     if not isinstance(data, dict):
         return jsonify({"error": "Patch request must be a JSON object"}), 400
     # Invalid entries must never be discarded into an empty list (upgrade all).
-    valid_pkg = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9.+\\-_]{0,199}$")
+    valid_pkg = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9.+_-]{0,199}$")
     packages = data.get("packages", [])
     hold = data.get("hold", [])
     for values in (packages, hold):
