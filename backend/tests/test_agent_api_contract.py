@@ -223,7 +223,7 @@ def test_agent_main_retries_without_registering_routes(monkeypatch):
         raise KeyboardInterrupt
 
     monkeypatch.setattr(agent_mod, "start_http_server", lambda *a, **k: None)
-    monkeypatch.setattr(agent_mod.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(agent_mod, "time", SimpleNamespace(sleep=lambda _seconds: None))
     monkeypatch.setattr(agent_mod.app, "run", run)
     with pytest.raises(KeyboardInterrupt):
         agent_mod.main(port=18080, metrics_port=19100)
