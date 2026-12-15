@@ -302,3 +302,85 @@ CI adds MySQL 8.4 and MariaDB 10.11 live SQL import and failure-after-DDL
 checks. Application integrity and real infrastructure acceptance remain
 separate gates. The malformed duplicate CI job tail in the previous
 commit is corrected without removing any previous gates.
+
+
+## Verified backup retention and offline KVM disk recovery
+
+Retention is an operator-run reversible quarantine, not deletion or a
+scheduled production purge. scripts/quarantine_verified_backup.py requires a
+separate PM_BACKUP_RETENTION_PUBLIC_KEY signed permit (domain
+PatchMaster/backup-retention/v1 followed by NUL and canonical JSON). Its
+candidate and at least two distinct newer surviving file records bind
+name, size, digest and completed_at. Survivors also carry an independently
+asserted recovery report digest. The authority is responsible for validating
+those reports and their dataset binding before signing. Run only on a private,
+dedicated, quiesced same-filesystem repository. The worker verifies file bytes,
+serializes retention, records admission, durably publishes a quarantine link,
+rechecks surviving bytes, then removes only the original link. No permanent
+purge, production scheduling, or Windows repository support is provided.
+
+scripts/run_kvm_disk_recovery.py uses a separate PM_KVM_RECOVERY_PUBLIC_KEY
+and domain PatchMaster/kvm-offline-disk-recovery/v1 followed by NUL and
+canonical JSON. A signed permit binds the raw disk bytes, source and different
+target identities, stable execution ID and expiration. The operator stages a
+quiesced raw artifact in an isolated recovery host. The worker uses a fresh
+directory, real qemu-img convert/check/compare and virtual-size validation.
+No backing chain, live VM attachment, guest boot, or production overwrite.
+The QEMU CI job exercises actual disk conversion and comparison plus retention
+regression checks. Full libvirt VM backup, VM boot and application recovery,
+Hyper-V and VMware adapters remain separate requirements.
+
+CI correction: E2E runs on supported Ubuntu 24.04. The backend trust import
+is explicit, the obsolete unsigned policy test verifies refusal without
+network dispatch, and PostgreSQL staged archive input is unbuffered so a
+prefix probe cannot advance the OS-level stdin offset handed to Docker.
+The prior PostgreSQL failure did not expose stderr; this suspected defect
+requires a fresh live run rather than a claimed resolution.
+
+
+## Cold libvirt lifecycle
+
+scripts/run_libvirt_lifecycle.py implements operator-run cold capture and
+isolated transient boot using local qemu:///session or qemu:///system.
+The separate PM_LIBVIRT_LIFECYCLE_PUBLIC_KEY signs host-bound permits in
+domain PatchMaster/libvirt-cold-lifecycle/v1 (NUL then canonical JSON).
+Capture authorizes source VM UUID, exact inactive XML SHA-256 and disk
+size; requires an already powered-off, exclusively quiesced x86_64 BIOS
+guest with one standalone raw file disk under the approved disk root,
+no snapshots, NVRAM or passthrough. It checks source state/configuration
+before and after copying and compares disk contents with qemu-img.
+It does not shut down or modify the source. Operators must prevent
+concurrent source startup and storage writes throughout capture.
+
+Boot authorizes different source/target identities, exact disk permit
+SHA-256 (computed over its canonical signed body), bounded vCPU/memory,
+domain type (qemu or kvm) and a fixed-format PM_RECOVERY_... guest serial
+marker. The separately signed disk permit validates actual bytes. The
+worker generates a fresh guest identity and minimal XML (no original
+guest XML imported), creates a paused transient guest, validates devices
+before resuming, observes a bounded serial marker, and verifies removal.
+Only the matching transient guest may be destroyed. A dedicated offline
+recovery host and nonconcurrent operator control are mandatory. Failure
+leaves evidence and does not authorize retry with the same execution ID.
+The receipt records guest boot observation, not application health or
+independent acceptance. Hosted CI uses a disposable BIOS fixture under
+local unprivileged libvirt with software emulation; hardware KVM,
+multi-disk/UEFI, application health, native Hyper-V and VMware acceptance
+remain distinct requirements.
+
+
+## Hyper-V and VMware portable disk adapters
+
+scripts/run_hypervisor_disk_recovery.py requires an independently signed
+PM_PORTABLE_HYPERVISOR_PUBLIC_KEY permit, domain
+PatchMaster/portable-hypervisor-disk/v1 followed by NUL and canonical JSON.
+It binds source/target identity, execution ID, archive size and SHA-256,
+validity window and platform (hyperv or vmware). The isolated worker
+generates actual dynamic VHDX or single-file monolithicSparse VMDK from
+verified raw bytes, compares complete logical contents, checks standalone
+metadata, hashes the reconstructed disk and publishes a durable receipt.
+The existing real QEMU acceptance job includes both formats and failure
+cases. No native hypervisor import, registration, boot or application
+acceptance is claimed. Native Hyper-V and vSphere/ESXi lifecycle adapters
+must enforce their own platform-specific isolation and VM identity checks;
+VMware format compatibility with the intended target must be demonstrated.
