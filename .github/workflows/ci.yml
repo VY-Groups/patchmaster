@@ -232,7 +232,7 @@ jobs:
 
   e2e:
     name: E2E (Playwright)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: [lint, backend-tests, security-scan, frontend-build, mysql-family-recovery]
     steps:
       - uses: actions/checkout@v4
