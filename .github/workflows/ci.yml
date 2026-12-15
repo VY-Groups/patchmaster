@@ -184,46 +184,46 @@ jobs:
       - name: Install Chromium
         working-directory: frontend
         run: npx playwright install --with-deps chromium
-      # Optional live stack: configure ONE repo secret, PM_E2E_ENV, with the
-      # contents of a working .env (JWT_SECRET, PM_SECRET_KEY, LICENSE_*,
-      # POSTGRES_PASSWORD, GF_ADMIN_PASSWORD, PM_ADMIN_*, PLAYWRIGHT_REAL_*).
-      # Without it, real-backend.spec.js skips itself (spec reads the same env
-      # below) and the stubbed specs still run.
-      - name: Write deployment env (live-stack e2e)
-        env:
-          PM_E2E_ENV: ${{ secrets.PM_E2E_ENV }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Generate isolated CI deployment credentials and test authority
         run: |
-          if [ -n "$PM_E2E_ENV" ]; then
-            printf '%s\n' "$PM_E2E_ENV" > .env
-            echo "HAS_ENV=true" >> "$GITHUB_ENV"
-            echo "Live-stack e2e enabled."
-          else
-            echo "HAS_ENV=false" >> "$GITHUB_ENV"
-            echo "::notice::PM_E2E_ENV secret not configured - live-stack spec will skip."
-          fi
-      - name: Start stack
-        if: env.HAS_ENV == 'true'
-        run: docker compose up -d --build
-      - name: Wait for stack health
-        if: env.HAS_ENV == 'true'
+          python -m pip install cryptography
+          python scripts/prepare_ci_e2e.py "$RUNNER_TEMP/pm-e2e.env" "$RUNNER_TEMP/pm-e2e.license"
+      - name: Start disposable stack
+        run: docker compose --env-file "$RUNNER_TEMP/pm-e2e.env" -p pm-ci-e2e up -d --build db backend frontend
+      - name: Install disposable signed license and verify readiness
         run: |
+          docker compose --env-file "$RUNNER_TEMP/pm-e2e.env" -p pm-ci-e2e exec -T backend sh -c 'umask 077; mkdir -p /opt/patchmaster && cat > /opt/patchmaster/license.key' < "$RUNNER_TEMP/pm-e2e.license"
+          docker compose --env-file "$RUNNER_TEMP/pm-e2e.env" -p pm-ci-e2e exec -T backend python -c 'from license import get_license_info; d=get_license_info(force_refresh=True); assert d["valid"] and d["activated"] and not d["expired"], "Disposable PM2 license rejected by shipping verifier"'
           for i in $(seq 1 60); do
-            curl -fsS http://localhost:3000/api/health >/dev/null 2>&1 && exit 0
+            if curl -fsS http://127.0.0.1:3000/api/health >/dev/null 2>&1 &&
+              curl -fsS http://127.0.0.1:3000/api/license/status | python -c 'import json,sys; d=json.load(sys.stdin); assert d["valid"] and d["activated"] and not d["expired"]'; then
+              exit 0
+            fi
             sleep 5
           done
-          echo "Stack did not become healthy in 300s" >&2
-          docker compose logs --tail 80
+          echo "Disposable licensed stack did not become healthy" >&2
           exit 1
-      - name: Run Playwright suite
+      - name: Build preview for stubbed browser tests
         working-directory: frontend
+        run: npm run build
+      - name: Run mandatory Playwright suite
+        working-directory: frontend
+        env:
+          PLAYWRIGHT_REQUIRE_REAL: "1"
         run: |
-          # Export the deployment env (incl. PLAYWRIGHT_REAL_*) when present;
-          # absent vars make real-backend.spec.js skip itself.
-          if [ "$HAS_ENV" = "true" ]; then set -a; . ../.env; set +a; fi
-          npx playwright test
-      - name: Stack logs on failure
-        if: failure() && env.HAS_ENV == 'true'
-        run: docker compose logs --tail 200
+          set -a
+          . "$RUNNER_TEMP/pm-e2e.env"
+          set +a
+          npx playwright test --forbid-only
+      - name: Stack status on failure
+        if: failure()
+        run: |
+          if [ -f "$RUNNER_TEMP/pm-e2e.env" ]; then
+            docker compose --env-file "$RUNNER_TEMP/pm-e2e.env" -p pm-ci-e2e ps
+          fi
       - name: Upload Playwright report
         if: always()
         uses: actions/upload-artifact@v4
@@ -233,4 +233,8 @@ jobs:
           retention-days: 14
       - name: Tear down
         if: always()
-        run: docker compose down -v || true
+        run: |
+          if [ -f "$RUNNER_TEMP/pm-e2e.env" ]; then
+            docker compose --env-file "$RUNNER_TEMP/pm-e2e.env" -p pm-ci-e2e down -v --remove-orphans
+          fi
+          rm -f "$RUNNER_TEMP/pm-e2e.env" "$RUNNER_TEMP/pm-e2e.license"
