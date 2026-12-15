@@ -167,7 +167,7 @@ class WinRmConnector(Connector):
         transport = self.credentials.get("transport", "negotiate")
         user = self.credentials.get("username")
         password = self.credentials.get("password", "")
-        if transport != "certificate" and not user:
+        if transport != "certificate" and (not isinstance(user, str) or not user):
             return False
         try:
             if transport == "negotiate":
@@ -178,6 +178,8 @@ class WinRmConnector(Connector):
             else:
                 import winrm
                 if transport == "ldap":
+                    if not isinstance(user, str) or not user:
+                        return False
                     domain = self.credentials.get("domain", "")
                     if domain and "\\" not in user and "@" not in user:
                         user = f"{domain}\\{user}"
