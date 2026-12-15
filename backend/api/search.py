@@ -5,6 +5,7 @@ from sqlalchemy import select, or_, func
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.dialects.postgresql import array
 import logging
+from typing import Any
 
 from database import get_db
 from auth import get_current_user
@@ -23,7 +24,7 @@ async def global_search(
 ):
     """Search across hosts, CVEs, and jobs with optimized queries."""
     term = f"%{q}%"
-    results = {"hosts": [], "cves": [], "jobs": []}
+    results: dict[str, list[dict[str, Any]]] = {"hosts": [], "cves": [], "jobs": []}
 
     try:
         # Hosts - optimized with index hints and limit

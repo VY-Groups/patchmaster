@@ -1,7 +1,7 @@
 """CVE / Advisory mapping API — track vulnerabilities per host."""
 
 from datetime import datetime
-from typing import Optional
+from typing import Any, Optional
 import os
 import csv
 import io
@@ -465,7 +465,7 @@ async def import_cves(
             val = row.get(key) or row.get(key.title()) or row.get(key.upper())
             if val:
                 host_tokens.append(str(val))
-        host_refs = []
+        host_refs: list[dict[str, int | str]] = []
         if host_tokens:
             merged = ",".join(host_tokens).replace(";", ",")
             for token in [t.strip() for t in merged.split(",") if t.strip()]:
@@ -510,7 +510,7 @@ async def import_cves(
     created = 0
     updated = 0
     host_links_created = 0
-    invalid_cve_ids = []  # BUG-008 FIX: Track invalid CVE IDs
+    invalid_cve_ids: list[str] = []  # BUG-008 FIX: Track invalid CVE IDs
     for row in records:
         # BUG-008 FIX: Track and report invalid CVE IDs
         if not CVE_ID_PATTERN.match(row["cve_id"]):
@@ -565,7 +565,7 @@ async def import_cves(
     await db.commit()
 
     # BUG-008 FIX: Return detailed report including invalid CVE IDs
-    response = {
+    response: dict[str, Any] = {
         "created": created,
         "updated": updated,
         "processed": len(records),

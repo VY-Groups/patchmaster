@@ -68,11 +68,11 @@ async def deliver_with_retry(
     if config is None:
         config = WebhookRetryConfig()
 
-    attempts_log = []
+    attempts_log: list[Dict[str, Any]] = []
     headers = headers or {"Content-Type": "application/json"}
 
     for attempt in range(config.max_retries):
-        attempt_log = {
+        attempt_log: Dict[str, Any] = {
             "attempt": attempt + 1,
             "timestamp": datetime.utcnow().isoformat(),
             "url": url,
@@ -83,7 +83,7 @@ async def deliver_with_retry(
                 response = await client.post(url, json=payload, headers=headers)
                 attempt_log["status_code"] = response.status_code
 
-                if response.status_code < 400:
+                if 200 <= response.status_code < 300:
                     # Success
                     attempt_log["success"] = True
                     attempts_log.append(attempt_log)
@@ -146,7 +146,7 @@ async def deliver_with_retry(
 
     return (
         False,
-        attempts_log[-1].get("status_code", 0) if attempts_log else 0,
+        int(attempts_log[-1].get("status_code", 0)) if attempts_log else 0,
         attempts_log,
     )
 
@@ -189,7 +189,7 @@ def webhook_retry(
                 url, payload, headers, config
             )
             # Store attempts on the function for logging/audit
-            wrapper.attempts = attempts
+            setattr(wrapper, "attempts", attempts)
             return success, status_code
 
         return wrapper

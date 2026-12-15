@@ -210,3 +210,24 @@ def test_unauthenticated_public_endpoints_stay_open(client):
     """Public read endpoints must NOT be behind _require_auth."""
     assert client.get("/job/status").status_code == 200
     assert client.get("/api/version").status_code == 200
+
+
+def test_agent_main_retries_without_registering_routes(monkeypatch):
+    calls = []
+    original_routes = _route_table()
+
+    def run(**kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            raise OSError("test startup failure")
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(agent_mod, "start_http_server", lambda *a, **k: None)
+    monkeypatch.setattr(agent_mod, "time", SimpleNamespace(sleep=lambda _seconds: None))
+    monkeypatch.setattr(agent_mod.app, "run", run)
+    with pytest.raises(KeyboardInterrupt):
+        agent_mod.main(port=18080, metrics_port=19100)
+    assert calls == [
+        {"host": "0.0.0.0", "port": 18080, "debug": False, "use_reloader": False}
+    ] * 2
+    assert _route_table() == original_routes

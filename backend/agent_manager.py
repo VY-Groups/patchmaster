@@ -181,7 +181,7 @@ def check_memory_usage(current_mb: float) -> dict:
     Returns:
         dict with 'within_limit' (bool), 'current_mb', 'limit_mb', 'action'
     """
-    result = {
+    result: dict[str, float | bool | str | None] = {
         "within_limit": True,
         "current_mb": current_mb,
         "limit_mb": MAX_AGENT_MEMORY_MB,
