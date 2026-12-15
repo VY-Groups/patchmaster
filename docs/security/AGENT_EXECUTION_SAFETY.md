@@ -367,3 +367,20 @@ independent acceptance. Hosted CI uses a disposable BIOS fixture under
 local unprivileged libvirt with software emulation; hardware KVM,
 multi-disk/UEFI, application health, native Hyper-V and VMware acceptance
 remain distinct requirements.
+
+
+## Hyper-V and VMware portable disk adapters
+
+scripts/run_hypervisor_disk_recovery.py requires an independently signed
+PM_PORTABLE_HYPERVISOR_PUBLIC_KEY permit, domain
+PatchMaster/portable-hypervisor-disk/v1 followed by NUL and canonical JSON.
+It binds source/target identity, execution ID, archive size and SHA-256,
+validity window and platform (hyperv or vmware). The isolated worker
+generates actual dynamic VHDX or single-file monolithicSparse VMDK from
+verified raw bytes, compares complete logical contents, checks standalone
+metadata, hashes the reconstructed disk and publishes a durable receipt.
+The existing real QEMU acceptance job includes both formats and failure
+cases. No native hypervisor import, registration, boot or application
+acceptance is claimed. Native Hyper-V and vSphere/ESXi lifecycle adapters
+must enforce their own platform-specific isolation and VM identity checks;
+VMware format compatibility with the intended target must be demonstrated.

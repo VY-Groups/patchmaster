@@ -134,7 +134,7 @@ jobs:
           python-version: "3.12"
       - run: sudo apt-get update && sudo apt-get install -y qemu-utils
       - run: pip install -r backend/requirements.txt pytest==9.1.1
-      - run: pytest -q tests/test_kvm_disk_recovery.py tests/test_verified_retention.py
+      - run: pytest -q tests/test_kvm_disk_recovery.py tests/test_verified_retention.py tests/test_hypervisor_disk_adapters.py
         working-directory: backend
         env:
           PM_REQUIRE_QEMU_RECOVERY: "1"

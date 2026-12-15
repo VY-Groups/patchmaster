@@ -69,7 +69,7 @@ def test_real_libvirt_cold_capture_and_isolated_guest_boot(tmp_path):
     disk_public, sign_disk = signer(disk.canonical)
     source_id, backup_id, restore_id = uuid.uuid4().hex, uuid.uuid4().hex, uuid.uuid4().hex
     source_uuid = str(uuid.UUID(hex=source_id))
-    marker = "PM_RECOVERY_BOOT_OK"
+    marker = "PM_RECOVERY_BOOT_VERIFIED"
     raw = boot_sector(marker)
     source_dir, backup_dir, recovery_dir = (tmp_path / n for n in ("source", "backup", "recovery"))
     for directory in (source_dir, backup_dir, recovery_dir):

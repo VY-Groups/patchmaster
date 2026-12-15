@@ -95,7 +95,10 @@ def _xml(raw):
     # libvirt-produced XML only. Refuse document declarations and oversized data.
     if len(raw) > 1024 * 1024 or b"<!" in raw:
         raise ValueError("Unsupported domain XML")
-    return ET.fromstring(raw)
+    try:
+        return ET.fromstring(raw)
+    except ET.ParseError:
+        raise ValueError("Invalid domain XML") from None
 
 
 def _source_path(raw, body, disk_root):
@@ -120,7 +123,9 @@ def _source_path(raw, body, disk_root):
     if (entry.get("device") != "disk" or entry.get("type") != "file" or source is None
             or set(source.attrib) != {"file"} or list(source)
             or driver is None or driver.get("type") != "raw"
-            or entry.find("backingStore") is not None or entry.find("encryption") is not None
+            or entry.find("encryption") is not None
+            or (entry.find("backingStore") is not None
+                and (entry.find("backingStore").attrib or list(entry.find("backingStore"))))
             or entry.find("shareable") is not None):
         raise ValueError("Only a standalone nonshared raw disk is supported")
     path = source.get("file")
@@ -253,6 +258,10 @@ def _isolated_domain(raw, body, image, serial):
     if any(devices.findall(tag) for tag in forbidden):
         raise ValueError("Guest isolation not established")
     disks, serials = devices.findall("disk"), devices.findall("serial")
+    consoles = devices.findall("console")
+    if any(console.get("type") != "file" or console.find("source") is None
+           or console.find("source").get("path") != serial for console in consoles):
+        raise ValueError("Unexpected external guest console")
     if (len(disks) != 1 or disks[0].find("source") is None
             or disks[0].find("source").get("file") != image
             or disks[0].get("type") != "file" or disks[0].get("device") != "disk"
