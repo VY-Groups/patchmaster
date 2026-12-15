@@ -416,7 +416,7 @@ def test_build_upstream_service_url_preserves_prometheus_graph_path():
     assert url == "http://127.0.0.1:9090/api/monitoring/embed/prometheus/graph?g0.expr=up"
 
 
-def test_heartbeat_ensures_schema_before_lookup(monkeypatch):
+def test_heartbeat_uses_startup_schema_without_request_ddl(monkeypatch):
     class FakeHost:
         id = 7
         hostname = "host-1"
@@ -458,13 +458,10 @@ def test_heartbeat_ensures_schema_before_lookup(monkeypatch):
         async def commit(self):
             return None
 
-    state = {"schema": False}
-
     async def fake_ensure_schema(_db):
-        state["schema"] = True
+        pytest.fail("schema initialization belongs to startup, not heartbeat")
 
     async def fake_find_by_agent_id(_db, agent_id):
-        assert state["schema"] is True
         assert agent_id == "agent-1"
         return FakeHost()
 
@@ -484,22 +481,26 @@ def test_heartbeat_ensures_schema_before_lookup(monkeypatch):
     monkeypatch.setattr(register_v2, "_find_legacy_host", fake_find_legacy)
     monkeypatch.setattr(register_v2, "_allocate_hostname", fake_allocate_hostname)
     monkeypatch.setattr(register_v2, "_ensure_os_family_group", fake_group)
+    monkeypatch.setattr(register_v2, "_schedule_mirror_automation_for_host", lambda *a, **k: None)
+    async def fake_sync(_db):
+        return None
+    monkeypatch.setattr(register_v2, "sync_prometheus_agent_targets", fake_sync)
 
     resp = asyncio.run(register_v2.heartbeat(FakeRequest(), FakeDB()))
     assert resp == {"status": "ok"}
 
 
-def test_heartbeat_returns_plaintext_when_schema_setup_fails(monkeypatch):
+def test_heartbeat_returns_plaintext_when_lookup_fails(monkeypatch):
     class FakeRequest:
         client = type("Client", (), {"host": "172.24.50.211"})()
 
         async def json(self):
             return {"hostname": "host-1", "ip": "172.24.50.211"}
 
-    async def fake_ensure_schema(_db):
-        raise RuntimeError("schema unavailable")
+    async def fake_lookup(_db, _agent_id):
+        raise RuntimeError("database unavailable")
 
-    monkeypatch.setattr(register_v2, "_ensure_host_schema", fake_ensure_schema)
+    monkeypatch.setattr(register_v2, "_find_host_by_agent_id", fake_lookup)
 
     resp = asyncio.run(register_v2.heartbeat(FakeRequest(), object()))
     assert resp.status_code == 500

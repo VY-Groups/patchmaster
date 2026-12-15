@@ -304,7 +304,7 @@ bash build-rpm.sh                # RHEL/CentOS (.rpm)
 | `passlib[bcrypt]` | 1.7.4 | Password hashing |
 | `bcrypt` | 5.0.0 | Bcrypt hashing library |
 | `prometheus-client` | 0.24.1 | Metrics exposition |
-| `authlib` | 1.3.2 | OIDC/OAuth2 SSO |
+| `authlib` | 1.9.1 | OIDC/OAuth2 SSO |
 | `slowapi` | 0.1.9 | Rate limiting |
 | `strawberry-graphql` | ≥0.217.0 | GraphQL API |
 | `dulwich` | ≥0.25.0 | Pure-Python Git (PatchRepo) |

@@ -189,7 +189,8 @@ main() {
     # keys must never be packaged (plan S0-1 F - supplied via SHARED_AUTHORITY_ENV).
     [[ -f "$ROOT_DIR/license.key" ]] && cp "$ROOT_DIR/license.key" "$PKG_TEMP_DIR/license.key" && echo "    [+] Included license.key"
     [[ -f "$ROOT_DIR/patchmaster-license-public.env" ]] && cp "$ROOT_DIR/patchmaster-license-public.env" "$PKG_TEMP_DIR/patchmaster-license-public.env" && echo "    [+] Included patchmaster-license-public.env"
-    cp "$ROOT_DIR"/.env.production "$PKG_TEMP_DIR/" 2>/dev/null || true
+    # Package only the credential-free template, never deployment environment files.
+    cp "$ROOT_DIR"/.env.production.example "$PKG_TEMP_DIR/"
     cp "$ROOT_DIR"/auto-setup.* "$PKG_TEMP_DIR/" 2>/dev/null || true
 
     cat >"$PKG_TEMP_DIR/BUILD-MANIFEST.txt" <<EOF

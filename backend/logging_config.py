@@ -64,12 +64,14 @@ class AsyncLogHandler(logging.Handler):
         self,
         batch_size: int = LOG_BATCH_SIZE,
         batch_interval: float = LOG_BATCH_INTERVAL,
+        handlers: Optional[list[logging.Handler]] = None,
     ):
         super().__init__()
         self.batch_size = batch_size
         self.batch_interval = batch_interval
         self.buffer: list[logging.LogRecord] = []
-        self.lock = threading.Lock()
+        self._buffer_lock = threading.RLock()
+        self.handlers = list(handlers or [])
         self._shutdown = False
 
         # Start background writer thread
@@ -78,10 +80,9 @@ class AsyncLogHandler(logging.Handler):
 
     def emit(self, record: logging.LogRecord):
         """Add record to buffer."""
-        if self._shutdown:
-            return
-
-        with self.lock:
+        with self._buffer_lock:
+            if self._shutdown:
+                return
             self.buffer.append(record)
             if len(self.buffer) >= self.batch_size:
                 self._flush_buffer()
@@ -92,7 +93,7 @@ class AsyncLogHandler(logging.Handler):
 
         while not self._shutdown:
             time.sleep(self.batch_interval)
-            with self.lock:
+            with self._buffer_lock:
                 if self.buffer:
                     self._flush_buffer()
 
@@ -107,17 +108,17 @@ class AsyncLogHandler(logging.Handler):
 
         # Write to all handlers
         for handler in self.handlers:
-            try:
-                for record in records:
-                    handler.emit(record)
-            except Exception as e:
-                # Log the error instead of silently swallowing
-                logging.warning(f"AsyncLogHandler: failed to emit records: {e}")
+            for record in records:
+                try:
+                    if record.levelno >= handler.level:
+                        handler.handle(record)
+                except Exception:
+                    self.handleError(record)
 
     def shutdown(self):
         """Gracefully shutdown the handler."""
         self._shutdown = True
-        with self.lock:
+        with self._buffer_lock:
             if self.buffer:
                 self._flush_buffer()
         if hasattr(self, "_thread"):
@@ -154,7 +155,7 @@ def setup_logging(
         dict with configuration info
     """
     # Determine log level
-    level = getattr(logging, (log_level or os.getenv("PM_LOG_LEVEL", "INFO")).upper())
+    level = getattr(logging, (log_level or os.getenv("PM_LOG_LEVEL") or "INFO").upper())
 
     # Get root logger
     root_logger = logging.getLogger()
@@ -168,6 +169,7 @@ def setup_logging(
     console_handler = logging.StreamHandler(sys.stdout)
     console_handler.setLevel(level)
 
+    console_formatter: logging.Formatter
     if use_json:
         console_formatter = JSONFormatter()
     else:
@@ -193,6 +195,7 @@ def setup_logging(
             )
             file_handler.setLevel(level)
 
+            file_formatter: logging.Formatter
             if use_json:
                 file_formatter = JSONFormatter()
             else:
