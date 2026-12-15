@@ -7,8 +7,8 @@ Mapped from `patchmaster-counter-plan.md` (v2 delta items P1–P6 and capability
 | Capability | Status in codebase |
 |---|---|
 | Agent-based management | Done (agents, heartbeat, tokens) |
-| Agentless (SSH/WinRM) | Done (connectors with real SSH exec; WinRM interface + pywinrm) |
-| Relay / remote offices | Done (jump + distribution cache + checksum) |
+| Agentless (SSH/WinRM) | Partial (SSH trusted-key execution and SFTP; WinRM HTTPS execution/probe; live acceptance pending) |
+| Relay / remote offices | Partial (distribution cache exists; relay execution unavailable until real transport is implemented) |
 | Scanning and risk score (PMRS) | Done (TCP scan, PMRS with breakdown) |
 | Config audit | Done (compliance controls + findings model) |
 | Third-party apps | Stub (catalog target = hand-verified list approach) |
@@ -46,3 +46,5 @@ Mapped from `patchmaster-counter-plan.md` (v2 delta items P1–P6 and capability
 | 3 | Small changes, tests first, green CI gates; second reviewer on creds/signing/auth | Followed |
 | 4 | AI-written diff reviewed by person before merge | Followed |
 | 5 | Reimplement behaviours; no copying competitor layouts/text/assets | Followed (clean-room) |
+
+Unified Linux agent inventory and reboot checks use the existing authenticated /run API over a trusted HTTPS reverse proxy; set PM_AGENT_HTTPS_PORT only after provisioning TLS with IP SAN certificates and controller trust. Windows agent commands, agent transfers and patch mutation remain unavailable in the unified connector until policy/rollback integration. Existing agent API is unchanged. SSH/WinRM internal helpers can select a host-scoped vault credential ID using an already-authorized host and database session; the encrypted value is JSON with username/password (and optional WinRM transport). No global fallback. Set PM_MASTER_KEY or PM_MASTER_KEY_FILE; insecure legacy fallback keys require controlled migration before use. Unsupported operations must report failure, not simulated success. WinRM requires a trusted HTTPS listener (5986); transfers are not implemented. Live transport acceptance remains outstanding.

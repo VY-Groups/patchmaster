@@ -209,7 +209,6 @@ async def list_hosts(
     q = select(Host).options(selectinload(Host.groups), selectinload(Host.tags))
     count_q = select(func.count(Host.id))
 
-    base_conditions = []
     if search:
         search_filter = or_(
             Host.hostname.ilike(f"%{search}%"),
