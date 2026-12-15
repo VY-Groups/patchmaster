@@ -143,3 +143,162 @@ The result explicitly identifies isolated_artifact_copy, not database,
 service or full-system recovery. Backup workers share the execution fence.
 Automatic artifact transfer, real isolated target provisioning, database/VM
 restore and independent health acceptance remain separate gates.
+
+
+## Bounded signing-key rotation
+
+Each authority role may independently configure its operator-controlled
+PM_AGENT_EXECUTION_KEYRING, PM_AGENT_ARTIFACT_KEYRING,
+PM_AGENT_RECOVERY_KEYRING or PM_AGENT_RECONCILIATION_KEYRING JSON value.
+The schema is a list of one active and optionally one retiring public key,
+each with public_key (base64 raw Ed25519), not_before and not_after
+(Unix seconds), and state. A retiring key may verify only grants issued
+before active.not_before and only until its explicit expiry, no more than
+300 seconds after cutover. Remove a compromised key immediately; do not
+retain it for overlap. Invalid explicit configuration does not fall back
+to the legacy single key. With no keyring configured, the existing
+single-key contract is preserved. The direct controller signing seed
+must match the active execution key during explicit rotation.
+
+Provision the keyring through protected service configuration on each
+affected controller/agent; stage coordinated service restarts during a
+maintenance window. This is bounded verification and signer selection,
+not automated fleet distribution or a production key rotation.
+
+
+Run python scripts/check_execution_trust.py <public-manifest.json> before
+deployment. The manifest contains agent_id and keyrings, where keyrings
+maps all four PM_AGENT_*_KEYRING names to the arrays described above.
+The preflight rejects duplicate authority keys across roles and keys
+outside their active validity window. Output contains public SHA-256
+fingerprints and times only. Compare them with the independently
+approved deployment record. This validates staged configuration, not
+a running service's identity or installed trust state.
+
+
+## Independently authorized artifact distribution
+
+The controller administrator can POST the existing independently signed
+offline_install manifest to /api/agent/{host_ip}/offline/distribute/{name}.
+Only a named, approved file in the controller's local repository is
+streamed to the configured HTTPS agent. The endpoint independently
+verifies the grant and exact bytes, rechecks authorization at publication,
+and atomically publishes without replacing different existing bytes.
+Transfer is limited to 512 MiB per artifact and a 6000-character manifest
+header; larger artifacts require a separate transfer protocol. Distribution
+does not consume the execution grant or start installation. Execution
+still verifies staged bytes and durably consumes the grant. Real HTTPS,
+Windows filesystem publication and complete fleet distribution acceptance
+remain required.
+
+
+## Windows native boot identity candidate
+
+PM_AGENT_WINDOWS_BOOT_ID_ENABLED=1 opts a test endpoint into the native
+Windows boot-environment GUID query. It refuses unknown structure lengths,
+zero GUIDs and failed queries, with no time-based fallback. The independent
+attestation still binds both boot IDs and the original fence. Native API
+availability and actual reboot identity change need dedicated Windows
+Server acceptance before enabling in production. The frontend supports
+submitting a signed reconciliation attestation and transferring approved
+artifacts separately from installation.
+
+
+## Fixed diagnostics and signed service remediation
+
+Live diagnostic commands now use an exact, cross-checked argv catalog
+with no shell, arbitrary arguments or caller-selected working directory.
+The controller uses the registered endpoint token and configured HTTPS
+trust, and the agent requires its registered token. Legacy arbitrary
+DevOps scripts and YAML mutation are refused, including controller
+dispatch to older agents. This intentionally restricts legacy policy and
+admin-task functionality until migration.
+
+Administrators can POST a typed request with execution_id, unit and
+desired_state (active or inactive) to /api/agent/{host_ip}/policy/service.
+The controller signs the operation using the execution authority and
+reserves the ID before verified TLS dispatch. The Linux agent requires
+the unit to appear in the protected PM_AGENT_MANAGED_SERVICE_UNITS JSON
+list, independently verifies the grant, and uses the shared crash fence.
+A fixed systemctl argv observes state before and after mutation; a
+successful subprocess exit alone is not completion. Unverified mutation
+retains the fence. This is bounded service-state remediation, not a
+complete CIS benchmark, arbitrary policy engine, or Windows remediation.
+
+
+## Signed host trust enrollment
+
+An independently provisioned enrollment public key
+(PM_AGENT_TRUST_ENROLLMENT_PUBLIC_KEY) verifies a versioned public-only
+host bundle. The envelope body contains version=1, agent_id, generation,
+issued_at, expires_at and all four keyrings. The signing domain is
+PatchMaster/agent-trust-enrollment/v1 followed by a NUL byte and canonical
+sorted compact UTF-8 JSON. The signature uses Ed25519. The enrollment root
+must be separate from every execution/recovery role. Enrollment permits
+are valid for at most one day; authority key validity is enforced separately.
+
+On a POSIX endpoint with an existing protected configuration directory,
+the authorized deployment identity can run
+python scripts/install_execution_trust.py manifest.json --directory /etc/patchmaster/trust --expected-generation 0
+with the local PM_AGENT_EXECUTION_ID and enrollment public key configured.
+The installer serializes updates, verifies the previous signed generation,
+requires exactly the next generation, and atomically publishes the bundle.
+Configure PM_AGENT_TRUST_BUNDLE_PATH=/etc/patchmaster/trust/trust-bundle.json
+in the agent service (with the pinned identity and enrollment key). An
+explicit bundle takes precedence over legacy environment keys, and missing
+or invalid bundles fail closed. The service reads and verifies the bundle
+for each authorization. The installer never installs private keys or
+changes the service, and does not permit an ordinary generation rollback.
+Privileged file restoration, enrollment-root rotation, Windows ACL-native
+installation and automated remote fleet rollout still require their own
+acceptance and controls.
+
+
+## Transactional PostgreSQL recovery drill candidate
+
+On a dedicated isolated POSIX recovery machine only, an independent
+PM_POSTGRES_DRILL_PUBLIC_KEY authorizes a one-time custom-format archive
+restore. scripts/run_postgres_recovery_drill.py accepts a signed permit,
+archive and private evidence directory. The permit body binds source and
+different target agent identities, execution ID, archive digest and size,
+pinned locally present postgres image digest, expected table count and
+validity window. The signing domain is
+PatchMaster/isolated-postgres-drill/v1 followed by NUL and canonical JSON.
+The worker rehashes private staged bytes before consuming a durable
+admission, then uses a disposable local container with no network, host
+mounts or published ports. pg_restore is single-transaction and exit-on-error.
+The report records observed table count, not application data correctness
+or independent recovery acceptance. The independent verifier must still
+test application integrity and issue separate accepted evidence. No
+production database connection or destination is accepted. Live container
+execution, VM restore, full-system restore and integrated controller
+drill dispatch remain pending. Mock VM backup success is now refused.
+Automatic pre-backup deletion is removed; retention must be separately
+verified before implementation.
+
+
+Hosted Linux CI now resolves the digest of its already provisioned
+disposable PostgreSQL image and requires a real pg_dump -> isolated
+pg_restore exercise, plus rejection of a malformed archive. A missing
+image fails the mandatory CI configuration instead of skipping the test.
+This gate does not test production database restoration or application
+health, and remains unverified until its exact-head run completes.
+
+
+## MySQL/MariaDB isolated logical recovery
+
+scripts/run_mysql_recovery_drill.py requires the separate
+PM_MYSQL_DRILL_PUBLIC_KEY and signed permit domain
+PatchMaster/isolated-mysql-family-drill/v1 followed by NUL and canonical JSON.
+The permit pins mysql@sha256:... or mariadb@sha256:..., artifact bytes,
+different source/target identities, execution ID and expected table count.
+The worker imports into a disposable socket-only container, with no network,
+host mounts, published ports, root OS user or global restore-account
+privileges. Batch import disables local infile and does not force through
+SQL errors. Durable evidence is published only after the expected table
+count matches. Since DDL may commit implicitly, the report explicitly
+does not claim transaction-wide rollback or independent acceptance.
+CI adds MySQL 8.4 and MariaDB 10.11 live SQL import and failure-after-DDL
+checks. Application integrity and real infrastructure acceptance remain
+separate gates. The malformed duplicate CI job tail in the previous
+commit is corrected without removing any previous gates.

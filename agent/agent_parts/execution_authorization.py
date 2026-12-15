@@ -8,6 +8,7 @@ import time
 import tempfile
 
 from . import _hub
+from .trust_keys import verify_trusted_signature
 
 DOMAIN = b"PatchMaster/agent-patch-execution/v1\x00"
 ID = re.compile(r"[0-9a-f]{32}")
@@ -26,7 +27,6 @@ def payload_hash(payload):
 def verified_grant(payload, grant, now=None, *, operation="patch"):
     try:
         from cryptography.exceptions import InvalidSignature
-        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
     except ImportError:
         return None
     try:
@@ -41,7 +41,7 @@ def verified_grant(payload, grant, now=None, *, operation="patch"):
         identity = os.environ.get("PM_AGENT_EXECUTION_ID", "")
         if (not identity or body["agent_id"] != identity
                 or type(body["version"]) is not int or body["version"] != 1
-                or operation not in ("patch", "offline_install", "backup_recovery")
+                or operation not in ("patch", "offline_install", "backup_recovery", "service_policy")
                 or body["operation"] != operation
                 or type(body["requester_id"]) is not int or body["requester_id"] <= 0
                 or not isinstance(body["execution_id"], str) or not ID.fullmatch(body["execution_id"])
@@ -55,10 +55,10 @@ def verified_grant(payload, grant, now=None, *, operation="patch"):
             return None
         key_name = {"offline_install": "PM_AGENT_ARTIFACT_PUBLIC_KEY",
                     "backup_recovery": "PM_AGENT_RECOVERY_PUBLIC_KEY",
-                    "patch": "PM_AGENT_EXECUTION_PUBLIC_KEY"}[operation]
-        key = base64.b64decode(os.environ.get(key_name, ""), validate=True)
+                    "patch": "PM_AGENT_EXECUTION_PUBLIC_KEY",
+                    "service_policy": "PM_AGENT_EXECUTION_PUBLIC_KEY"}[operation]
         signature = base64.b64decode(grant["signature"], validate=True)
-        Ed25519PublicKey.from_public_bytes(key).verify(signature, canonical(body))
+        verify_trusted_signature(key_name, canonical(body), signature, issued_at=issued, now=clock)
         return body
     except (ValueError, TypeError, KeyError, InvalidSignature, OverflowError):
         return None
@@ -112,7 +112,10 @@ def persist_execution_result(execution_id, state, result):
     receipt = {**admission, "state": "reboot_pending" if reboot_pending else state,
                "completed_at": int(time.time()),
                "success": state == "success" and not reboot_pending,
-               "execution_performed": result.get("execution_performed") is True,
+               # Unknown execution is not equivalent to no mutation.
+               "execution_performed": (result.get("execution_performed")
+                                       if type(result.get("execution_performed")) is bool else None),
+               "reboot_required": result.get("reboot_required") is True,
                "rollback_verified": isinstance(result.get("rollback"), dict)
                                     and result["rollback"].get("verified") is True
                                     and result["rollback"].get("success") is True}
@@ -122,6 +125,12 @@ def persist_execution_result(execution_id, state, result):
             and re.fullmatch(r"[0-9a-f]{64}", result["artifact_sha256"])):
         receipt.update(recovery_scope="isolated_artifact_copy", artifact_verified=True,
                        artifact_sha256=result["artifact_sha256"])
+    if (state == "success" and result.get("policy_verified") is True
+            and result.get("observed_state") in ("active", "inactive")
+            and result.get("previous_state") in ("active", "inactive")
+            and isinstance(result.get("unit"), str)):
+        receipt.update(policy_verified=True, unit=result["unit"],
+                       previous_state=result["previous_state"], observed_state=result["observed_state"])
     fd, temporary = tempfile.mkstemp(prefix=".execution-result-", dir=_hub.STATE_DIR)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:

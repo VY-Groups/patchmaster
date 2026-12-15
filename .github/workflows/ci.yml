@@ -103,6 +103,16 @@ jobs:
       # Floor=41 clears both with margin; raise to the next whole percent once
       # more tests land (never below a value both platforms already pass).
       # Report uploads as an artifact either way.
+      - name: Resolve disposable PostgreSQL image for mandatory recovery drill
+        run: |
+          digest="$(docker image inspect postgres:15-alpine --format '{{index .RepoDigests 0}}')"
+          digest="${digest##*@}"
+          if ! printf '%s' "$digest" | grep -Eq '^sha256:[0-9a-f]{64}$'; then
+            echo "Pinned local PostgreSQL image digest unavailable" >&2
+            exit 1
+          fi
+          echo "PM_TEST_POSTGRES_DRILL_IMAGE=postgres@$digest" >> "$GITHUB_ENV"
+          echo "PM_REQUIRE_POSTGRES_DRILL=1" >> "$GITHUB_ENV"
       - run: pytest -q --cov=. --cov-report=xml --cov-fail-under=41
         working-directory: backend
         env:
@@ -113,6 +123,37 @@ jobs:
           name: coverage-report
           path: backend/coverage.xml
           retention-days: 14
+
+  mysql-family-recovery:
+    name: Isolated recovery (${{ matrix.engine }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - engine: mysql
+            tag: "8.4"
+          - engine: mariadb
+            tag: "10.11"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r backend/requirements.txt pytest==9.1.1
+      - name: Prepare disposable database image
+        env:
+          ENGINE: ${{ matrix.engine }}
+          TAG: ${{ matrix.tag }}
+        run: |
+          docker pull "$ENGINE:$TAG"
+          digest="$(docker image inspect "$ENGINE:$TAG" --format '{{index .RepoDigests 0}}')"
+          digest="${digest##*@}"
+          printf '%s' "$digest" | grep -Eq '^sha256:[0-9a-f]{64}$'
+          echo "PM_TEST_MYSQL_DRILL_IMAGE=$ENGINE@$digest" >> "$GITHUB_ENV"
+          echo "PM_REQUIRE_MYSQL_DRILL=1" >> "$GITHUB_ENV"
+      - run: pytest -q tests/test_mysql_recovery_drill.py
+        working-directory: backend
 
   security-scan:
     name: Security scan (bandit + pip-audit + gitleaks)
@@ -192,7 +233,7 @@ jobs:
   e2e:
     name: E2E (Playwright)
     runs-on: ubuntu-24.04
-    needs: [lint, backend-tests, security-scan, frontend-build]
+    needs: [lint, backend-tests, security-scan, frontend-build, mysql-family-recovery]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

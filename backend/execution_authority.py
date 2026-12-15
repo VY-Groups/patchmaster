@@ -9,7 +9,8 @@ import ssl
 import time
 
 from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from trust_keys import verify_trusted_signature, validate_signing_key
 
 DOMAIN = b"PatchMaster/agent-patch-execution/v1\x00"
 ID = re.compile(r"[0-9a-f]{32}")
@@ -94,6 +95,7 @@ def signed_patch_request(host, request, *, requester_id):
     payload = dict(request)
     payload["dry_run"] = False
     issued = int(time.time())
+    validate_signing_key("PM_AGENT_EXECUTION_PUBLIC_KEY", key, now=issued)
     body = {"version": 1, "operation": "patch", "agent_id": identity,
             "execution_id": execution_id, "requester_id": requester_id,
             "payload_sha256": hashlib.sha256(_json(payload)).hexdigest(),
@@ -127,9 +129,9 @@ def _authorized_independent_request(host, request, *, requester_id, operation, f
                 or not body["issued_at"] <= int(time.time()) < body["expires_at"]
                 or not 0 < body["expires_at"] - body["issued_at"] <= 300):
             raise ValueError("Artifact authorization scope mismatch")
-        raw = base64.b64decode(os.environ.get(key_name, ""), validate=True)
-        Ed25519PublicKey.from_public_bytes(raw).verify(
-            base64.b64decode(grant["signature"], validate=True), canonical(body))
+        verify_trusted_signature(key_name, canonical(body),
+                                 base64.b64decode(grant["signature"], validate=True),
+                                 issued_at=body["issued_at"], now=int(time.time()))
     except (TypeError, ValueError, KeyError, InvalidSignature, AttributeError, OverflowError):
         raise ValueError("Independent artifact authorization required") from None
     origin, tls, headers = trusted_agent_transport(host)
@@ -150,3 +152,28 @@ def authorized_backup_request(host, request, *, requester_id):
         fields={"execution_id", "config_id", "backup_log_id", "artifact"},
         key_name="PM_AGENT_RECOVERY_PUBLIC_KEY", endpoint="/backup/restore",
     )
+
+
+def signed_service_policy_request(host, request, *, requester_id):
+    from service_policy_protocol import validate_service_policy
+
+    validate_service_policy(request)
+    if type(requester_id) is not int or requester_id <= 0:
+        raise ValueError("Registered requester required")
+    origin, tls, headers = trusted_agent_transport(host)
+    try:
+        seed = base64.b64decode(os.environ.get("PM_AGENT_EXECUTION_SIGNING_KEY", ""), validate=True)
+        key = Ed25519PrivateKey.from_private_bytes(seed)
+    except (ValueError, TypeError):
+        raise ValueError("Execution signing authority unavailable") from None
+    payload = dict(request)
+    issued = int(time.time())
+    validate_signing_key("PM_AGENT_EXECUTION_PUBLIC_KEY", key, now=issued)
+    body = {"version": 1, "operation": "service_policy", "agent_id": host.agent_id,
+            "execution_id": payload["execution_id"], "requester_id": requester_id,
+            "payload_sha256": hashlib.sha256(_json(payload)).hexdigest(),
+            "issued_at": issued, "expires_at": issued + 300}
+    payload["authorization"] = {
+        "body": body, "signature": base64.b64encode(key.sign(canonical(body))).decode("ascii"),
+    }
+    return payload, origin + "/policy/apply", tls, headers

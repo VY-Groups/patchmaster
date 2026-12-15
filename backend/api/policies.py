@@ -448,52 +448,19 @@ def _render_command_template(command_template: str, parameters: dict[str, Any]) 
 async def _run_command_on_host(
     db: AsyncSession, host_id: int, command: str, timeout: int, working_dir: str = ""
 ) -> dict[str, Any]:
-    host, url = await _agent_url_for_host_id(host_id, "/run", db)
-    async with httpx.AsyncClient(timeout=float(timeout) + 10.0) as client:
-        response = await client.post(
-            url,
-            json={"command": command, "timeout": timeout, "working_dir": working_dir},
-            headers=_agent_run_headers(host),
-        )
-        payload = response.json()
-    if response.status_code >= 400:
-        raise HTTPException(
-            status_code=502,
-            detail=payload.get("error")
-            or payload.get("detail")
-            or "Agent command failed",
-        )
-    payload.setdefault("host_id", host.id)
-    payload.setdefault("host_ip", host.ip)
-    return payload
+    from api.agent_proxy import _run_fixed_diagnostic
+
+    host = await db.get(Host, host_id)
+    if host is None:
+        raise HTTPException(404, "Host not found")
+    result = await _run_fixed_diagnostic(host, command, timeout, working_dir)
+    return {**result, "host_id": host.id, "host_ip": host.ip}
 
 
 async def apply_policy_on_host(host_ip: str, policy_content: str, host=None) -> dict:
-    url = f"http://{host_ip}:{AGENT_PORT}/policy/apply"
-    try:
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            resp = await client.post(
-                url, json={"policy": policy_content}, headers=_agent_auth_headers(host)
-            )
-            if resp.status_code == 200:
-                result = resp.json()
-                logger.info("Policy applied on %s: %s", host_ip, result)
-                return {"host": host_ip, "success": True, "result": result}
-            logger.error(
-                "Failed to apply policy on %s (HTTP %s): %s",
-                host_ip,
-                resp.status_code,
-                resp.text,
-            )
-            return {
-                "host": host_ip,
-                "success": False,
-                "error": resp.text,
-                "status_code": resp.status_code,
-            }
-    except Exception as exc:
-        logger.error("Connection error applying policy on %s: %s", host_ip, exc)
-        return {"host": host_ip, "success": False, "error": str(exc)}
+    # Never dispatch unsigned legacy YAML, even to older agents.
+    return {"host": host_ip, "success": False, "status_code": 409,
+            "error": "Migrate to signed typed service policy execution"}
 
 
 async def _write_policy_execution(

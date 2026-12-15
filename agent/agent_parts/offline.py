@@ -1,6 +1,7 @@
 """Offline package upload/install routes and worker (split out of agent.py,
 plan.md S0-5)."""
 import glob
+import json
 import os
 import threading
 import time
@@ -67,6 +68,45 @@ def offline_upload():
     except Exception as e:
         _hub.logger.error(f"offline_upload: unexpected error: {e}", exc_info=True)
         return jsonify({"error": str(e)}), 500
+
+
+@_hub.app.route("/offline/distribute/<name>", methods=["POST"])
+@_hub._require_auth
+@fenced_storage_mutation
+def offline_distribute(name):
+    """Transfer approved bytes only; never execute or overwrite an artifact."""
+    from .api import _registered_execution_token_error
+    from .artifact_execution import distribute_artifact, validate_payload, MAX_TRANSFER_BYTES
+    from .execution_authorization import verified_grant
+
+    error = _registered_execution_token_error()
+    if error is not None:
+        return error
+    length = request.content_length
+    if length is None or not 0 < length <= MAX_TRANSFER_BYTES:
+        return jsonify({"error": "Bounded content length required"}), 413
+    try:
+        manifest = json.loads(request.headers.get("X-PatchMaster-Artifact-Grant", ""))
+        if not isinstance(manifest, dict):
+            raise ValueError("Invalid manifest")
+        payload = {key: value for key, value in manifest.items() if key != "authorization"}
+        validate_payload(payload)
+        item = next((entry for entry in payload["artifacts"] if entry["name"] == name), None)
+        if item is None or item["size"] != length:
+            raise ValueError("Artifact size mismatch")
+    except (ValueError, TypeError):
+        return jsonify({"error": "Explicit artifact manifest required"}), 400
+    grant = manifest.get("authorization")
+    def valid():
+        return verified_grant(payload, grant, operation="offline_install") is not None
+    if not valid():
+        return jsonify({"error": "Independent artifact authorization required"}), 403
+    try:
+        return jsonify(distribute_artifact(payload, name, request.stream, grant_valid=valid))
+    except ValueError:
+        return jsonify({"error": "Artifact digest or destination conflict"}), 409
+    except OSError:
+        return jsonify({"error": "Durable artifact transfer failed"}), 503
 
 
 @_hub.app.route("/offline/list", methods=["GET"])

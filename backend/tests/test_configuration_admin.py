@@ -9,38 +9,18 @@ import api.maintenance as maintenance
 import api.policies as policies
 
 
-def test_apply_policy_on_host_returns_success(monkeypatch):
-    class DummyResponse:
-        status_code = 200
+def test_legacy_unsigned_policy_is_refused_without_network(monkeypatch):
+    from unittest.mock import MagicMock
 
-        def json(self):
-            return {"applied": True}
-
-    class DummyClient:
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, exc_type, exc, tb):
-            return False
-
-        async def post(self, url, json=None, headers=None):
-            assert url == "http://10.0.0.10:8080/policy/apply"
-            assert json == {"policy": "packages:\n  hold: []"}
-            assert headers == {"Authorization": "Bearer host-token"}
-            return DummyResponse()
-
-    monkeypatch.setattr(policies.httpx, "AsyncClient", lambda timeout=30.0: DummyClient())
-
-    result = asyncio.run(
-        policies.apply_policy_on_host(
-            "10.0.0.10",
-            "packages:\n  hold: []",
-            SimpleNamespace(agent_token="host-token"),
-        )
-    )
-
-    assert result["success"] is True
-    assert result["result"]["applied"] is True
+    transport = MagicMock()
+    monkeypatch.setattr(policies.httpx, "AsyncClient", transport)
+    result = asyncio.run(policies.apply_policy_on_host(
+        "10.0.0.10", "packages:\n  hold: []",
+        SimpleNamespace(agent_token="fixture-host"),
+    ))
+    assert result["success"] is False
+    assert result["status_code"] == 409
+    transport.assert_not_called()
 
 
 def test_apply_policy_to_hosts_returns_per_host_results(monkeypatch):
