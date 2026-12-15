@@ -205,12 +205,12 @@ async def _run_profile_execution(profile_id: int, initiated_by: str, trigger_typ
                     if rollback_on_failure:
                         for fh in failed_hosts:
                             host_id = int(fh["host_id"])
-                            snap_name = snapshot_names.get(host_id)
-                            if not snap_name:
+                            rollback_snapshot = snapshot_names.get(host_id)
+                            if not rollback_snapshot:
                                 continue
                             rb = await client.post(
                                 f"{MASTER_API_BASE}/api/agent/by-host/{host_id}/snapshot/rollback",
-                                json={"name": snap_name},
+                                json={"name": rollback_snapshot},
                             )
                             if rb.status_code == 200:
                                 summary["rolled_back_hosts"].append(host_id)

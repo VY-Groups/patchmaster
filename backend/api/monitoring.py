@@ -211,6 +211,8 @@ def _parse_prometheus_vector(results: list) -> dict[str, float]:
             continue
         raw_value = row.get("value") or [None, None]
         value_text = raw_value[1] if isinstance(raw_value, list) and len(raw_value) > 1 else None
+        if value_text is None:
+            continue
         try:
             values[instance] = float(value_text)
         except Exception:

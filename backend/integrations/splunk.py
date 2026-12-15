@@ -48,7 +48,7 @@ class SplunkIntegration:
         fields: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
         """Build a Splunk event payload."""
-        payload = {
+        payload: Dict[str, Any] = {
             "event": event,
             "host": host or "Patch-SecOps Solution",
             "source": self.source,

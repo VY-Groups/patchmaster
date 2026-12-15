@@ -8,7 +8,7 @@ import os
 import secrets
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, List, Optional
 import asyncio
 
 import httpx
@@ -576,8 +576,8 @@ async def _dispatch_escalation_notifications(
                     async def _send_email_target(email=u.email, body=message, subject=title):
                         _send_email_via_cfg(cfg, email, subject, body)
                     await _deliver_with_retry("email", u.email, payload, _send_email_target)
-            elif cfg.get("to"):
-                to_addr = cfg.get("to")
+            elif isinstance(cfg.get("to"), str) and cfg.get("to"):
+                to_addr = str(cfg["to"])
                 payload = {"event": "cicd_approval_escalated", "deployment_id": dep.id, "title": title, "message": message}
                 async def _send_email_default(email=to_addr, body=message, subject=title):
                     _send_email_via_cfg(cfg, email, subject, body)
@@ -2059,7 +2059,7 @@ async def cicd_progress_analytics(
             bucket[status] += 1
         else:
             bucket["other"] += 1
-    points = []
+    points: list[dict[str, Any]] = []
     for day in sorted(day_map.keys()):
         row = day_map[day]
         points.append(
