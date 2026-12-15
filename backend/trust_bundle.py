@@ -9,10 +9,7 @@ import stat
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
-if __package__:
-    from .trust_keys import ROLES, parse_keyring
-else:
-    from trust_keys import ROLES, parse_keyring
+from trust_keys import ROLES, parse_keyring
 
 DOMAIN = b"PatchMaster/agent-trust-enrollment/v1\x00"
 MAX_BYTES = 32768

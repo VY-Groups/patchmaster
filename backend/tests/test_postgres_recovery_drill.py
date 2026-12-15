@@ -117,3 +117,18 @@ pg_dump --format=c drill
         drill.run_drill(sign(corrupt), str(artifact), str(directory),
                         identity="isolated-target", public_key=public, now=150)
     assert not (directory / ("c" * 32 + ".report.json")).exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX recovery worker")
+def test_archive_prefix_probe_does_not_advance_subprocess_file_descriptor(permit):
+    body, sign, public, artifact, directory = permit
+    expected = artifact.read_bytes()
+
+    def runner(permit_body, stream):
+        # subprocess stdin reads the OS descriptor rather than Python buffers.
+        assert os.read(stream.fileno(), len(expected)) == expected
+        return permit_body["expected_tables"]
+
+    report = drill.run_drill(sign(body), str(artifact), str(directory),
+                            identity="isolated-target", public_key=public, now=150, runner=runner)
+    assert report["transactional_restore_observed"] is True

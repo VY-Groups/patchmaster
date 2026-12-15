@@ -33,6 +33,7 @@ initdb -D /tmp/drill/data -U postgres -A trust --no-locale >/dev/null
 pg_ctl -D /tmp/drill/data -o "-c listen_addresses='' -c unix_socket_directories=/tmp/drill/socket" -w start >/dev/null
 trap 'pg_ctl -D /tmp/drill/data -m fast -w stop >/dev/null 2>&1 || true' EXIT
 createdb --maintenance-db=postgres drill
+pg_restore --list /tmp/drill/backup.dump >/dev/null
 pg_restore --single-transaction --exit-on-error --no-owner --no-privileges --dbname=drill /tmp/drill/backup.dump >/dev/null
 psql -X -v ON_ERROR_STOP=1 -Atc "SELECT count(*) FROM information_schema.tables WHERE table_schema NOT IN ('pg_catalog','information_schema') AND table_type='BASE TABLE'"
 """
@@ -142,7 +143,7 @@ def run_verified_drill(envelope, artifact, evidence_directory, *, identity, publ
     if os.path.islink(artifact):
         raise ValueError("Regular archive required")
     fd = os.open(artifact, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, "rb") as src, tempfile.TemporaryFile(dir=directory) as staged:
+    with os.fdopen(fd, "rb") as src, tempfile.TemporaryFile(dir=directory, buffering=0) as staged:
         if not stat.S_ISREG(os.fstat(src.fileno()).st_mode):
             raise ValueError("Regular archive required")
         digest = hashlib.sha256()
