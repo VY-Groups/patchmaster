@@ -2,19 +2,20 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import select, desc
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import get_db
 from auth import get_current_user, require_role
-from models.db_models import EvidenceBundle, EvidenceItem
+from models.db_models import EvidenceBundle, EvidenceItem, UserRole
 
-router = APIRouter(prefix="/api/evidence", tags=["evidence"])
+router = APIRouter(prefix="/api/evidence", tags=["evidence"],
+                   dependencies=[Depends(require_role(UserRole.admin))])
 
 
 @router.get("/bundles")
-async def list_bundles(job_id: str = None, limit: int = 50, db: AsyncSession = Depends(get_db)):
+async def list_bundles(job_id: str = None, limit: int = Query(50, ge=1, le=200), db: AsyncSession = Depends(get_db)):
     stmt = select(EvidenceBundle).order_by(EvidenceBundle.id.desc()).limit(limit)
     if job_id:
         stmt = stmt.where(EvidenceBundle.job_id == job_id)

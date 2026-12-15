@@ -188,3 +188,37 @@ def test_unified_windows_template_and_strict_reboot_result(monkeypatch):
     host.os = "unknown"
     with pytest.raises(ValueError, match="Unsupported operating system"):
         _run(agentless.inventory(host))
+
+
+def test_windows_agent_uses_only_fixed_powershell(monkeypatch):
+    import base64
+    import json
+    import httpx
+    calls = []
+
+    async def main():
+        def handler(request):
+            command = json.loads(request.content)["command"]
+            calls.append(command)
+            output = "patchmaster-ready" if command.startswith("echo ") else "no"
+            return httpx.Response(200, json={"rc": 0, "output": output})
+
+        original = httpx.AsyncClient
+        monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: original(
+            transport=httpx.MockTransport(handler), **kwargs))
+        monkeypatch.setenv("PM_AGENT_HTTPS_PORT", "8443")
+        host = SimpleNamespace(id=1, ip="192.0.2.10", os="Windows Server 2022",
+                               agent_token="per-host-test")
+        conn = connector_for(host, mode="agent")
+        assert await conn.connect()
+        template = get_template("windows", "reboot_required")
+        assert (await conn.run(template)).stdout == "no"
+        assert calls[-1].startswith("powershell.exe -NoProfile -NonInteractive -EncodedCommand ")
+        assert base64.b64decode(calls[-1].split()[-1]).decode("utf-16-le") == (
+            "$ErrorActionPreference = 'Stop'; " + template)
+        assert not (await conn.run("Get-Process")).ok
+        assert not (await conn.run(get_template("windows", "apply_updates"))).ok
+        assert len(calls) == 2
+        await conn.close()
+
+    _run(main())

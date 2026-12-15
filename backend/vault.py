@@ -95,13 +95,14 @@ class CredentialVault:
 
     async def store(self, session, name: str, credential_type: str, scope: str = "global",
                     scope_id: Optional[str] = None, value: str = "",
-                    metadata: Optional[dict] = None, expires_at=None) -> Credential:
+                    metadata: Optional[dict] = None, expires_at=None, *, tenant_id: Optional[int] = None) -> Credential:
         wrapped, ct = self.encrypt(value)
         cred = Credential(
             name=name,
             credential_type=credential_type,
             scope=scope,
             scope_id=scope_id,
+            tenant_id=tenant_id,
             wrapped_dek=wrapped.decode("utf-8") if isinstance(wrapped, bytes) else str(wrapped),
             ciphertext=ct.decode("utf-8") if isinstance(ct, bytes) else str(ct),
             metadata_json=metadata or {},

@@ -55,15 +55,10 @@ async def inventory(host, mode: str = "ssh", credentials: dict = None, *, sessio
 
 
 async def apply_updates(host, mode: str = "ssh", credentials: dict = None, *, session=None, credential_id: int | None = None) -> dict:
-    conn = await _connector(host, mode, credentials, session, credential_id)
-    try:
-        if not await conn.connect():
-            return {"transport": mode, "output": "", "ok": False}
-        cmd = get_template(_host_family(host), "apply_updates")
-        r = await conn.run(cmd, {})
-        return {"transport": mode, "output": r.stdout, "ok": r.ok}
-    finally:
-        await conn.close()
+    # The legacy template performs an unrestricted system upgrade. Never
+    # invoke it before a scoped, approved job and evidence lifecycle exist.
+    return {"transport": mode, "output": "", "ok": False,
+            "reason": "approved patch execution not implemented"}
 
 
 async def reboot_required(host, mode: str = "ssh", credentials: dict = None, *, session=None, credential_id: int | None = None) -> bool:

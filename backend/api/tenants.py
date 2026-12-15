@@ -34,7 +34,8 @@ async def list_tenants(db: AsyncSession = Depends(get_db),
 
 
 @router.get("/{tenant_id}")
-async def get_tenant(tenant_id: int, db: AsyncSession = Depends(get_db)):
+async def get_tenant(tenant_id: int, db: AsyncSession = Depends(get_db),
+                     current_user: User = Depends(require_role(UserRole.admin))):
     t = await db.get(Tenant, tenant_id)
     if t is None:
         raise HTTPException(status_code=404, detail="tenant not found")
