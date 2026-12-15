@@ -78,3 +78,34 @@ def test_graphql_accepts_valid_access_token():
     )
     assert resp.status_code == 200, resp.text
     assert resp.json()["data"]["__typename"] == "Query"
+
+
+def test_graphql_rejects_non_admin():
+    from types import SimpleNamespace
+    app = _app()
+    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(role=UserRole.viewer)
+    with TestClient(app) as client:
+        assert client.post("/graphql", json=QUERY).status_code == 403
+
+
+def test_graphql_maps_current_database_fields():
+    from datetime import datetime
+    from types import SimpleNamespace
+    from api.graphql import HostType, PatchJobType, CVEType
+
+    now = datetime(2026, 1, 1)
+    host = HostType.from_db(SimpleNamespace(
+        id=1, hostname="test-host", ip="192.0.2.1", os_version="24.04",
+        is_online=True, last_heartbeat=now, tenant_id=None))
+    assert host.status == "online" and host.last_seen == now.isoformat()
+
+    job = PatchJobType.from_db(SimpleNamespace(
+        id=2, host_id=1, status="failed", action="install",
+        started_at=now, completed_at=now, result={"error": "failed"}))
+    assert job.error_message == "failed" and job.packages_installed is None
+
+    cve = CVEType.from_db(SimpleNamespace(
+        id="CVE-2026-12345", description="test", severity=SimpleNamespace(value="high"),
+        cvss_score=8.0, published_date=now, affected_products="example"))
+    assert cve.id == cve.cve_id == "CVE-2026-12345"
+    assert cve.severity == "high"

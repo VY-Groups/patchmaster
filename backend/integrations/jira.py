@@ -82,7 +82,7 @@ class JiraIntegration:
             api_token: API token (from https://id.atlassian.com/manage-profile/security/api-token)
             project_key: Jira project key (default: PATCH)
         """
-        self.url = (url or os.getenv("JIRA_URL", "")).rstrip("/")
+        self.url = (url or os.getenv("JIRA_URL") or "").rstrip("/")
         self.email = email or os.getenv("JIRA_EMAIL", "")
         self._api_token = api_token  # Store internal, access via property
         self.project_key = project_key or os.getenv("JIRA_PROJECT_KEY", "PATCH")

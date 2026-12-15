@@ -1,7 +1,7 @@
 ###############################################################################
 #  PatchMaster — Production Docker Compose
 #  Usage:
-#    cp .env.production .env
+#    (umask 077; cp .env.production.example .env)  # populate deployment secrets
 #    docker compose -f docker-compose.prod.yml up -d
 ###############################################################################
 

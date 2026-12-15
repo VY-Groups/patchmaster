@@ -191,9 +191,7 @@ def is_rate_limited(
     store: Dict[str, RateLimitEntry],
 ) -> bool:
     """Check if identifier is rate limited for endpoint (useful for testing)."""
-    limit, window = get_rate_limit_config(endpoint).get(
-        endpoint, (DEFAULT_RATE_LIMIT, DEFAULT_RATE_WINDOW)
-    )
+    limit, window = get_rate_limit_config(endpoint)
 
     entry = store.get(identifier)
     if not entry:
