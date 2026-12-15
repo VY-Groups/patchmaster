@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 import ipaddress
 import os
+import threading
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
@@ -166,7 +167,16 @@ class AgentConnector(UnavailableConnector):
 # Keep slow synchronous remote operations out of the ASGI loop and the
 # default executor (which is also used for DNS). Limit running workers per
 # process; the per-connector lock serializes access to its client/session.
-_TRANSPORT_EXECUTOR = ThreadPoolExecutor(max_workers=8, thread_name_prefix="pm-transport")
+_TRANSPORT_WORKERS = 8
+_TRANSPORT_EXECUTOR = ThreadPoolExecutor(max_workers=_TRANSPORT_WORKERS, thread_name_prefix="pm-transport")
+# Reserve a slot before submitting: ThreadPoolExecutor's internal queue
+# is otherwise unbounded. A process-wide threading semaphore works across
+# event loops without blocking an ASGI thread.
+_TRANSPORT_SLOTS = threading.BoundedSemaphore(_TRANSPORT_WORKERS)
+
+
+class TransportBusyError(RuntimeError):
+    """Remote execution capacity exhausted; the requested I/O was not submitted."""
 
 
 class BlockingConnector(Connector):
@@ -176,32 +186,56 @@ class BlockingConnector(Connector):
         # access the AsyncSession or lazily load a Host.
         self._ip = getattr(host, "ip", None)
         self._io_lock = asyncio.Lock()
+        self._needs_cleanup = False
 
-    async def _offload(self, operation, *args):
+    async def _offload(self, operation, *args, cleanup=False):
+        if not cleanup and self._io_lock.locked():
+            raise TransportBusyError("Connector operation already active")
         async with self._io_lock:
-            loop = asyncio.get_running_loop()
-            worker = loop.run_in_executor(_TRANSPORT_EXECUTOR, partial(operation, *args))
+            if cleanup and not self._needs_cleanup:
+                return None
+            if cleanup:
+                # Cleanup must not be rejected by ordinary admission; wait
+                # asynchronously for a worker without enqueueing more I/O.
+                while not _TRANSPORT_SLOTS.acquire(blocking=False):
+                    await asyncio.sleep(0.025)
+            elif not _TRANSPORT_SLOTS.acquire(blocking=False):
+                raise TransportBusyError("Remote transport capacity exhausted")
             try:
-                return await asyncio.shield(worker)
-            except asyncio.CancelledError:
-                # A cancelled asyncio waiter does not stop synchronous I/O.
-                # Keep ownership until the worker finishes so finally: close()
-                # cannot race it. Repeated cancellation must not release the
-                # lock prematurely. Library network timeouts remain in force.
-                while not worker.done():
-                    try:
-                        await asyncio.shield(worker)
-                    except asyncio.CancelledError:
-                        continue
-                    except Exception:
-                        break
-                if worker.done() and not worker.cancelled():
-                    worker.exception()  # consume worker failure on cancellation
-                raise
+                loop = asyncio.get_running_loop()
+                worker = loop.run_in_executor(_TRANSPORT_EXECUTOR, partial(operation, *args))
+                try:
+                    return await asyncio.shield(worker)
+                except asyncio.CancelledError:
+                    # Do not return a slot while a cancelled worker still owns
+                    # its session or executes network I/O.
+                    while not worker.done():
+                        try:
+                            await asyncio.shield(worker)
+                        except asyncio.CancelledError:
+                            continue
+                        except Exception:
+                            break
+                    if worker.done() and not worker.cancelled():
+                        worker.exception()
+                    raise
+            finally:
+                _TRANSPORT_SLOTS.release()
+
+    def _connect_owned(self):
+        self._needs_cleanup = True
+        connected = self._connect_sync()
+        # Both concrete connect implementations close failed sessions.
+        self._needs_cleanup = bool(connected)
+        return connected
+
+    def _close_owned(self):
+        self._close_sync()
+        self._needs_cleanup = False
 
     async def connect(self) -> bool:
         try:
-            return await self._offload(self._connect_sync)
+            return await self._offload(self._connect_owned)
         except asyncio.CancelledError:
             await self.close()
             raise
@@ -210,7 +244,7 @@ class BlockingConnector(Connector):
         return await self._offload(self._run_sync, template, params)
 
     async def close(self) -> None:
-        await self._offload(self._close_sync)
+        await self._offload(self._close_owned, cleanup=True)
 
     @abstractmethod
     def _connect_sync(self) -> bool:
