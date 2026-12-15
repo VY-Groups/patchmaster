@@ -6,6 +6,7 @@ Handlers register on the ONE app object the hub published and read all hub
 state through the _hub proxy at call time.
 """
 import glob
+import hmac
 import json
 import os
 import platform
@@ -29,22 +30,72 @@ except ImportError:  # Flask is optional until the API server runs (agent.py par
     jsonify = request = send_file = secure_filename = None
 
 from . import _hub
+from .mutation_fence import fenced_storage_mutation
 from .managers import AptManager, DnfManager
 
 @_hub.app.route("/job/status")
 def job_status():
+    if _hub.JOB_STATUS.get("execution_id"):
+        return jsonify({key: _hub.JOB_STATUS.get(key) for key in
+                        ("state", "current_job", "progress", "started_at")})
     return jsonify(_hub.JOB_STATUS)
+
+
+def _registered_execution_token_error():
+    """Global token is not sufficient for signed execution evidence."""
+    try:
+        with open(os.path.join(_hub.STATE_DIR, "token"), encoding="utf-8") as handle:
+            token = handle.read().strip()
+    except OSError:
+        return jsonify({"error": "Registered host token unavailable"}), 503
+    provided = request.headers.get("Authorization", "")
+    if not token or not hmac.compare_digest(provided.encode("utf-8"),
+                                            ("Bearer " + token).encode("utf-8")):
+        return jsonify({"error": "Registered host token required"}), 403
+    return None
+
+
+@_hub.app.route("/job/executions/<execution_id>")
+@_hub._require_auth
+def execution_result(execution_id):
+    """Only the registered host token can read correlated execution evidence."""
+    from .execution_authorization import read_execution_result
+    error = _registered_execution_token_error()
+    if error is not None:
+        return error
+    try:
+        with _hub._JOB_ADMISSION_LOCK:
+            result = read_execution_result(execution_id)
+        return jsonify(result)
+    except FileNotFoundError:
+        return jsonify({"error": "Execution not observed"}), 404
+    except (OSError, ValueError, TypeError, AttributeError):
+        return jsonify({"error": "Execution evidence unavailable"}), 409
+
+
+@_hub.app.route("/job/executions/<execution_id>/reconcile", methods=["POST"])
+@_hub._require_auth
+def reconcile_execution(execution_id):
+    from .execution_reconciliation import reconcile_after_reboot
+    error = _registered_execution_token_error()
+    if error is not None:
+        return error
+    result, status = reconcile_after_reboot(execution_id, request.get_json(silent=True))
+    return jsonify(result), status
 
 
 @_hub.app.route("/job/reset", methods=["POST"])
 @_hub._require_auth
 def job_reset():
-    if _hub.JOB_STATUS["state"] == "running":
-        return jsonify({"error": "Cannot reset running job"}), 400
-    _hub.JOB_STATUS["state"] = "idle"
-    _hub.JOB_STATUS["log"] = []
-    _hub.JOB_STATUS["last_result"] = None
-    return jsonify({"status": "reset"})
+    with _hub._JOB_ADMISSION_LOCK:
+        if _hub.JOB_STATUS["state"] == "running":
+            return jsonify({"error": "Cannot reset running job"}), 400
+        if os.path.lexists(os.path.join(_hub.STATE_DIR, "patch-execution.active")):
+            return jsonify({"error": "Execution reconciliation required"}), 409
+        _hub.JOB_STATUS["state"] = "idle"
+        _hub.JOB_STATUS["log"] = []
+        _hub.JOB_STATUS["last_result"] = None
+        return jsonify({"status": "reset"})
 
 
 @_hub.app.route("/health")
@@ -248,6 +299,7 @@ def software_queue_list():
 
 @_hub.app.route("/software/queue", methods=["POST"])
 @_hub._require_auth
+@fenced_storage_mutation
 def software_queue_add():
     data = request.get_json(silent=True) or {}
     action = str(data.get("action") or "install").strip().lower()
@@ -271,6 +323,7 @@ def software_queue_add():
 
 @_hub.app.route("/software/queue", methods=["DELETE"])
 @_hub._require_auth
+@fenced_storage_mutation
 def software_queue_clear():
     _hub._save_shutdown_queue([])
     return jsonify({"status": "cleared"})
@@ -440,6 +493,7 @@ def packages_installed():
 
 @_hub.app.route("/packages/refresh", methods=["POST"])
 @_hub._require_auth
+@fenced_storage_mutation
 def packages_refresh():
     """Refresh package cache."""
     rc, out = _hub.pkg_mgr.refresh()
@@ -505,7 +559,7 @@ def packages_uris():
 
 @_hub.app.route("/status")
 def status():
-    return jsonify(_hub.JOB_STATUS)
+    return job_status()
 
 
 @_hub.app.route("/job/history")
@@ -517,7 +571,9 @@ def job_history():
             with open(log_file, "r") as f:
                 for line in f:
                     try:
-                        jobs.append(json.loads(line))
+                        event = json.loads(line)
+                        if isinstance(event, dict) and not event.get("execution_id"):
+                            jobs.append(event)
                     except (json.JSONDecodeError, ValueError):
                         # Skip malformed JSON lines
                         pass
@@ -563,65 +619,20 @@ def archive_snapshot(name):
 @_hub.app.route("/snapshot/restore_upload", methods=["POST"])
 @_hub._require_auth
 def restore_upload():
-    """Upload a snapshot zip and restore it."""
-    if "file" not in request.files:
-        return jsonify({"error": "file required"}), 400
-    f = request.files["file"]
-    name = request.form.get("name") or Path(secure_filename(f.filename)).stem
-    safe_name = _hub._safe_snapshot_name(name)
-    if not safe_name:
-        return jsonify({"error": "Invalid snapshot name"}), 400
-    tmp_fd, tmp_path = tempfile.mkstemp(suffix=".zip")
-    os.close(tmp_fd)
-    f.save(tmp_path)
-    snap_dir = os.path.join(_hub.SNAPSHOT_DIR, safe_name)
-    os.makedirs(snap_dir, exist_ok=True)
-    try:
-        with zipfile.ZipFile(tmp_path, "r") as zip_ref:
-            _hub._safe_extract_zip(zip_ref, os.path.join(_hub.SNAPSHOT_DIR))
-        res = _hub._rollback_snapshot(safe_name)
-    except Exception as e:
-        res = {"success": False, "error": str(e)}
-    finally:
-        os.remove(tmp_path)
-    return jsonify(res), 200 if res.get("success") else 500
+    """Unverified archives cannot authorize endpoint recovery."""
+    return jsonify({"error": "Signed artifact recovery workflow required"}), 409
 
 
 @_hub.app.route("/snapshot/restore_url", methods=["POST"])
 @_hub._require_auth
 def restore_url():
-    data = request.get_json(silent=True) or {}
-    url = data.get("url")
-    name = data.get("name")
-    if not url:
-        return jsonify({"error": "url required"}), 400
-    tmp_fd, tmp_path = tempfile.mkstemp(suffix=".zip")
-    os.close(tmp_fd)
-    try:
-        urllib.request.urlretrieve(url, tmp_path)
-        if not name:
-            name = Path(url).stem or f"imported-{int(time.time())}"
-        safe_name = _hub._safe_snapshot_name(name)
-        if not safe_name:
-            return jsonify({"error": "Invalid name"}), 400
-        snap_dir = os.path.join(_hub.SNAPSHOT_DIR, safe_name)
-        os.makedirs(snap_dir, exist_ok=True)
-        with zipfile.ZipFile(tmp_path, "r") as zip_ref:
-            _hub._safe_extract_zip(zip_ref, os.path.join(_hub.SNAPSHOT_DIR))
-        res = _hub._rollback_snapshot(safe_name)
-        return jsonify(res), 200 if res.get("success") else 500
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
-    finally:
-        try:
-            os.remove(tmp_path)
-        except OSError:
-            # File may have already been deleted or is in use
-            pass
+    # Never fetch or unpack a caller-selected archive into live snapshots.
+    return jsonify({"error": "Signed artifact recovery workflow required"}), 409
 
 
 @_hub.app.route("/cleanup", methods=["POST"])
 @_hub._require_auth
+@fenced_storage_mutation
 def cleanup_resources():
     """Delete old snapshots and offline packages."""
     data = request.get_json(silent=True) or {}

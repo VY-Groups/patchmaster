@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useCallback } from 'react';
+import SignedExecutionPanel from './SignedExecutionPanel';
 
 export function OfflinePatchPage({ hosts, allowedOS = 'all', channelTitle = 'Offline Patching and Air-Gapped Setup', API, apiFetch, useInterval }) {
   const [selectedHost, setSelectedHost] = useState('');
@@ -242,6 +243,8 @@ export function OfflinePatchPage({ hosts, allowedOS = 'all', channelTitle = 'Off
 
       {selectedHost && (
         <>
+          <SignedExecutionPanel key={selectedHost} host={selectedHost} API={API} apiFetch={apiFetch}
+            useInterval={useInterval} mode="offline" />
           <div className="card">
             <div className="card-header">
               <h3>Available Updates Intake ({availableUpdates.length})</h3>
@@ -340,7 +343,7 @@ export function OfflinePatchPage({ hosts, allowedOS = 'all', channelTitle = 'Off
               <label className="toggle-option"><input type="checkbox" checked={autoRollback} onChange={e => setAutoRollback(e.target.checked)} /> Auto-Rollback</label>
             </div>
             <div style={{ marginTop: 16 }}>
-              <button className="btn btn-lg btn-success" onClick={installOffline} disabled={loading || offlinePkgs.length === 0 || (jobId && jobStatus?.status === 'running')}>
+              <button className="btn btn-lg btn-success" onClick={installOffline} disabled title="Use the independently signed artifact execution panel">
                 {jobId && jobStatus?.status === 'running' ? 'Installing...' : `Install ${selectedFiles.length || 'All'} Package(s)`}
               </button>
             </div>

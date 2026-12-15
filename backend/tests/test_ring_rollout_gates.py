@@ -67,12 +67,10 @@ def test_failing_pre_gate_holds_run(monkeypatch):
     assert res.get("error") == "gate_failed_pre"
 
 
-def test_passing_pre_gate_promotes(monkeypatch):
-    fake_session = _make({"pre": [{"type": "approval_granted"}], "on_failure": "hold"})
-    # inject approval via policy? approval comes from context/run_summary; default False -> fail.
-    # To pass, use a gate type that passes on empty hosts: host_reachable (vacuous)
+def test_empty_host_set_holds_run(monkeypatch):
     fake_session = _make({"pre": [{"type": "host_reachable"}], "on_failure": "hold"})
     import api.ring_rollout as rr
     monkeypatch.setattr(rr, "async_session", fake_session)
     res = asyncio.run(_execute_rollout_run(1))
-    assert res["status"] == "success"
+    assert res["status"] == "hold"
+    assert res["error"] == "gate_failed_pre"

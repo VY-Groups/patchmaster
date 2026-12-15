@@ -310,3 +310,182 @@ def test_downgrade_to_base_removes_schema():
 
     sig = asyncio.run(_schema_signature(FRESH_DB))
     assert "hosts" not in sig["tables"], "downgrade must drop the model schema"
+
+
+def test_real_evidence_insert_and_concurrent_chain(monkeypatch):
+    """The ORM mock did not enforce the NOT NULL constraint or concurrent ordering."""
+    from sqlalchemy import select
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+    from evidence import create_bundle
+    from models.db_models import EvidenceBundle, EvidenceItem
+
+    monkeypatch.delenv("PM_EVIDENCE_SIGNING_KEY", raising=False)
+
+    async def exercise():
+        dbname = "pm_migrate_evidence"
+        await _reset_db(dbname)
+        await _migrate(dbname)
+        engine = create_async_engine(_url_for(dbname))
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        try:
+            async def append(job_id):
+                async with factory.begin() as session:
+                    bundle = await create_bundle(
+                        session, job_id=job_id, items=[
+                            {"step": "patch", "kind": "result", "payload": {"ok": True}}
+                        ],
+                    )
+                    assert bundle.id is not None
+                    assert len(bundle.bundle_hash) == 64
+
+            await asyncio.gather(append("job-a"), append("job-b"))
+            async with factory() as session:
+                rows = (await session.execute(
+                    select(EvidenceBundle).order_by(EvidenceBundle.id)
+                )).scalars().all()
+                assert len(rows) == 2
+                assert rows[0].previous_bundle_hash is None
+                assert rows[1].previous_bundle_hash == rows[0].bundle_hash
+                assert len((await session.execute(select(EvidenceItem))).scalars().all()) == 2
+        finally:
+            await engine.dispose()
+
+    asyncio.run(exercise())
+
+
+def test_real_feed_sync_is_idempotent_and_rejects_malformed_batch(monkeypatch):
+    from sqlalchemy import func, select
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+    from feed_ingestion import KEVSource, FeedError, sync_source
+    from models.db_models import Vulnerability, ExploitSignal, VulnSource
+
+    async def exercise():
+        dbname = "pm_migrate_feed"
+        await _reset_db(dbname)
+        await _migrate(dbname)
+        engine = create_async_engine(_url_for(dbname))
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        plugin = KEVSource()
+        row = {"cveID": "CVE-2025-12345", "vulnerabilityName": "Fixture", "dateAdded": "2025-01-01"}
+        async def fetch(since=None):
+            return [row]
+        monkeypatch.setattr(plugin, "fetch", fetch)
+        try:
+            for _ in range(2):
+                async with factory.begin() as db:
+                    assert (await sync_source(plugin, db))["ingested"] == 1
+            async with factory() as db:
+                assert await db.scalar(select(func.count(Vulnerability.id))) == 1
+                assert await db.scalar(select(func.count(ExploitSignal.id))) == 1
+                assert await db.scalar(select(func.count(VulnSource.id))) == 1
+            async def invalid(since=None):
+                return [row, {"cveID": "invalid"}]
+            monkeypatch.setattr(plugin, "fetch", invalid)
+            async with factory() as db:
+                with pytest.raises(FeedError):
+                    await sync_source(plugin, db)
+                await db.rollback()
+                assert await db.scalar(select(func.count(Vulnerability.id))) == 1
+        finally:
+            await engine.dispose()
+    asyncio.run(exercise())
+
+
+def test_real_airgap_manifest_persistence_and_reverification(monkeypatch):
+    """Commit/read on a separate connection, refuse replay and modified evidence."""
+    import json
+    from sqlalchemy import select
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+    from models.db_models import EvidenceBundle
+    from models.db_models.evidence import AirgapSourceManifest
+    from test_airgap_trust import _signed
+    from airgap import import_bundle, read_verified_source_manifest
+
+    monkeypatch.delenv("PM_EVIDENCE_SIGNING_KEY", raising=False)
+
+    async def exercise():
+        dbname = "pm_migrate_airgap_manifest"
+        await _reset_db(dbname)
+        await _migrate(dbname)
+        engine = create_async_engine(_url_for(dbname))
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        signed, policy, _ = _signed()
+        try:
+            async with factory.begin() as session:
+                assert (await import_bundle(session, signed, policy))["ok"]
+                local_id = (await session.execute(select(EvidenceBundle.id))).scalar_one()
+            async with factory.begin() as session:
+                assert await read_verified_source_manifest(session, local_id, policy) == signed
+                assert not (await import_bundle(session, signed, policy))["ok"]
+                with pytest.raises(ValueError):
+                    await read_verified_source_manifest(session, local_id, {**policy, "tenant_id": "other"})
+                source = await session.get(AirgapSourceManifest, local_id)
+                record = json.loads(source.record)
+                record["verified_at"] -= 1
+                source.record = json.dumps(record)
+                await session.flush()
+                with pytest.raises(ValueError):
+                    await read_verified_source_manifest(session, local_id, policy)
+                record["manifest"]["items"][0]["payload"]["ok"] = False
+                source.record = json.dumps(record)
+                await session.flush()
+                with pytest.raises(ValueError):
+                    await read_verified_source_manifest(session, local_id, policy)
+        finally:
+            await engine.dispose()
+
+    asyncio.run(exercise())
+
+
+def test_real_direct_execution_concurrent_reservation_survives_ambiguous_network(monkeypatch):
+    """The DB uniqueness gate prevents double dispatch across controller sessions."""
+    from types import SimpleNamespace
+    import httpx
+    from fastapi import HTTPException
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+    from models.db_models.patching import DirectExecution
+    from api import agent_proxy
+
+    async def exercise():
+        dbname = "pm_migrate_direct_execution"
+        await _reset_db(dbname)
+        await _migrate(dbname)
+        engine = create_async_engine(_url_for(dbname))
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        host = SimpleNamespace(id=42, agent_id="fixture", tenant_id=7)
+        user = SimpleNamespace(id=3)
+        execution_id = "a" * 32
+        payload = {"execution_id": execution_id, "authorization": {
+            "body": {"payload_sha256": "b" * 64}
+        }}
+        calls = []
+        original = httpx.AsyncClient
+
+        async def handler(request):
+            calls.append(request)
+            raise httpx.ReadTimeout("lost acknowledgement")
+
+        monkeypatch.setattr(agent_proxy.httpx, "AsyncClient",
+                            lambda **kwargs: original(transport=httpx.MockTransport(handler), **kwargs))
+
+        async def dispatch():
+            async with factory() as db:
+                with pytest.raises(HTTPException) as exc:
+                    await agent_proxy._dispatch_reserved_execution(
+                        db, host, user, payload, "https://192.0.2.1/patch/execute", True, {},
+                    )
+                return exc.value.status_code
+        try:
+            assert sorted(await asyncio.gather(dispatch(), dispatch())) == [409, 502]
+            assert len(calls) == 1
+            async with factory() as db:
+                admission = await db.get(DirectExecution, execution_id)
+                assert admission.agent_id == "fixture"
+                assert admission.payload_sha256 == "b" * 64
+                assert admission.tenant_id == 7
+            assert await dispatch() == 409
+            assert len(calls) == 1
+        finally:
+            await engine.dispose()
+
+    asyncio.run(exercise())

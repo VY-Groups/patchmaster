@@ -39,7 +39,18 @@ def test_pmrs_backtest():
     cases = [{"factors": {"severity": 9, "known_exploited": True}, "known_exploited": True},
              {"factors": {"severity": 9, "known_exploited": False}, "known_exploited": False}]
     r = backtest(cases)
-    assert r["exploited_ranked_higher"] is True
+    # The label is an outcome, not a predictive feature. Identical remaining
+    # inputs must tie; the old assertion rewarded label leakage.
+    assert r["outcome_label_excluded"] is True
+    assert r["pairwise_accuracy"] == 0.5
+    assert r["exploited_ranked_higher"] is False
+    # Independent, differing inputs can still establish a meaningful ranking.
+    predictive = backtest([
+        {"factors": {"severity": 9}, "known_exploited": True},
+        {"factors": {"severity": 2}, "known_exploited": False},
+    ])
+    assert predictive["pairwise_accuracy"] == 1.0
+    assert predictive["exploited_ranked_higher"] is True
 
 
 def test_validate_bundle():

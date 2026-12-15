@@ -75,6 +75,19 @@ class PatchJob(Base):
 # â”€â”€ Patch Schedules â”€â”€
 
 
+class DirectExecution(Base):
+    """Controller admission survives network ambiguity and process restart."""
+    __tablename__ = "direct_executions"
+
+    execution_id = Column(String(32), primary_key=True)
+    host_id = Column(Integer, nullable=False)
+    agent_id = Column(String(100), nullable=False)
+    tenant_id = Column(Integer, nullable=True)
+    requester_id = Column(Integer, nullable=False)
+    payload_sha256 = Column(String(64), nullable=False)
+    created_at = Column(DateTime, nullable=False, default=_utcnow)
+
+
 class PatchSchedule(Base):
     __tablename__ = "patch_schedules"
     id = Column(Integer, primary_key=True)
@@ -320,6 +333,9 @@ class RingRolloutRun(Base):
     request_payload = Column(JSON, default=dict)
     summary = Column(JSON, default=dict)
     queue_job_id = Column(String(64), default="", index=True)
+    dispatch_state = Column(String(24), nullable=True, index=True)
+    dispatch_claimed_at = Column(DateTime, nullable=True)
+    dispatch_finished_at = Column(DateTime, nullable=True)
     started_at = Column(DateTime, nullable=True)
     completed_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=_utcnow)

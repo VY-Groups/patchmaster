@@ -52,11 +52,9 @@ jobs:
       - run: ruff check --select E9,F63,F7,F82 backend agent scripts
 
   type-check:
-    name: Type check (mypy, non-blocking)
+    name: Type check (mypy)
     runs-on: ubuntu-latest
-    # shortcut: 102 pre-existing errors in 24 files; flip continue-on-error to
-    # false as part of the S0-7 follow-up that clears them.
-    continue-on-error: true
+    # Enforce type safety now that the integration baseline has cleared mypy.
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -193,7 +191,7 @@ jobs:
 
   e2e:
     name: E2E (Playwright)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: [lint, backend-tests, security-scan, frontend-build]
     steps:
       - uses: actions/checkout@v4

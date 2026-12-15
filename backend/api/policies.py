@@ -1036,19 +1036,25 @@ async def resolve_policy_dependencies(
     """
     try:
         # Parse package metadata
+        if not 1 <= len(body.packages) <= 1000:
+            raise DependencyError("Specify 1 to 1000 packages")
         packages_metadata = {}
         for pkg in body.packages:
             metadata = parse_package_metadata(pkg)
+            if metadata.package_id in packages_metadata:
+                raise DependencyError("Duplicate package ID")
             packages_metadata[metadata.package_id] = metadata
 
-        # Resolve dependencies
-        package_ids = [pkg.get("id") for pkg in body.packages if pkg.get("id")]
-        resolved_order = resolve_dependencies(package_ids, packages_metadata)
+        # Resolve the complete declared graph. This is a proposed order,
+        # not proof of repository compatibility or authorization to install.
+        package_ids = list(packages_metadata)
+        resolved_order = await resolve_dependencies(package_ids, packages_metadata)
 
         return {
             "status": "success",
             "resolved_order": resolved_order,
             "packages_resolved": len(resolved_order),
+            "compatibility": "unverified",
         }
     except CircularDependencyError as e:
         raise HTTPException(

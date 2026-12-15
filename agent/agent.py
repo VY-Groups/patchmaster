@@ -25,6 +25,7 @@ import tarfile
 import psutil
 import functools
 import hmac as _hmac
+import hashlib
 import gc
 import sys
 from pathlib import Path
@@ -632,46 +633,139 @@ def record_job(job_data):
     """Log job history to disk (simple JSON lines)."""
     with open(os.path.join(LOG_DIR, "jobs.jsonl"), "a") as f:
         f.write(json.dumps(job_data) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
 
 
-def run_async_job(job_type, target_func, *args, **kwargs):
-    """Run a job in a background thread."""
-    if JOB_STATUS["state"] == "running":
-        return False, "Another job is already running"
+_JOB_ADMISSION_LOCK = threading.Lock()
 
-    def wrapper():
-        JOB_STATUS["state"] = "running"
-        JOB_STATUS["current_job"] = job_type
-        JOB_STATUS["started_at"] = time.time()
-        JOB_STATUS["progress"] = 0
-        JOB_STATUS["log"] = []
+
+def _sync_execution_directory():
+    # POSIX needs a directory fsync as well as a file fsync for durable names.
+    # Windows filesystem/ACL/power-loss acceptance remains a deployment gate.
+    if os.name != "nt":
+        fd = os.open(STATE_DIR, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
         try:
-            result = _normalize_job_result(target_func(*args, **kwargs))
-            JOB_STATUS["state"] = "success" if result.get("success") else "failed"
-            JOB_STATUS["last_result"] = result
-        except Exception as e:
-            JOB_STATUS["state"] = "failed"
-            JOB_STATUS["last_result"] = {"error": str(e)}
-            JOB_STATUS["log"].append(f"Critical Error: {str(e)}")
+            os.fsync(fd)
         finally:
-            JOB_STATUS["progress"] = 100
-            record_job(
-                {
-                    "type": job_type,
-                    "status": JOB_STATUS["state"],
-                    "result": JOB_STATUS["last_result"],
-                    "ts": time.time(),
-                }
-            )
-            # Reset to idle after a short delay or let client acknowledge?
-            # For simplicity, we stay in success/failed state until next job starts,
-            # but maybe auto-reset is risky if client misses it.
-            # We'll rely on client polling to see 'success' then stop polling.
-            # We can set state to idle on next job request start check.
-            pass
+            os.close(fd)
 
-    t = threading.Thread(target=wrapper)
-    t.start()
+
+def _release_execution_fence(path):
+    os.unlink(path)
+    _sync_execution_directory()
+
+
+def _kernel_boot_id():
+    """Linux kernel identity, not wall-clock or process start time."""
+    if IS_WINDOWS:
+        # Windows needs native boot identity acceptance before fence recovery.
+        return None
+    try:
+        with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as handle:
+            return str(uuid.UUID(handle.read().strip()))
+    except (OSError, ValueError):
+        return None
+
+
+def _claim_patch_execution(job_type="patch"):
+    """Exclusive persistent crash fence shared by agent workers.
+
+    A surviving marker means remote effects may have occurred. Never replay
+    merely because the process restarted. Only an operator with verified
+    recovery evidence may clear an interrupted marker.
+    """
+    path = os.path.join(STATE_DIR, "patch-execution.active")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as marker:
+        json.dump({"started_at": time.time(), "pid": os.getpid(), "job_type": job_type,
+                   "fence_id": uuid.uuid4().hex, "boot_id": _kernel_boot_id()}, marker)
+        marker.flush()
+        os.fsync(marker.fileno())
+    _sync_execution_directory()
+    return path
+
+
+def run_async_job(job_type, target_func, *args, execution_admission=None, **kwargs):
+    """Atomically admit one worker; never replay an interrupted patch."""
+    with _JOB_ADMISSION_LOCK:
+        if JOB_STATUS["state"] == "running":
+            return False, "Another job is already running"
+        try:
+            fence = _claim_patch_execution(job_type)
+        except OSError:
+            return False, "Execution fence exists or is unavailable; reconciliation required"
+        execution_id = None
+        if execution_admission is not None:
+            try:
+                execution_id = execution_admission()
+            except ValueError:
+                try:
+                    _release_execution_fence(fence)
+                except OSError:
+                    return False, "Execution fence release failed; reconciliation required"
+                return False, "Execution authorization expired or already consumed"
+            except OSError:
+                # Never release an uncertain persistent admission.
+                return False, "Execution admission storage unavailable; reconciliation required"
+        JOB_STATUS.pop("execution_id", None)
+        JOB_STATUS.update(state="running", current_job=job_type, started_at=time.time(),
+                          progress=0, log=[], last_result=None)
+        if execution_id is not None:
+            JOB_STATUS["execution_id"] = execution_id
+
+        def wrapper():
+            result = {"success": False, "error": "Worker did not complete"}
+            state = "failed"
+            try:
+                observed = target_func(*args, **kwargs)
+                if execution_id is not None and (
+                        not isinstance(observed, dict) or type(observed.get("success")) is not bool):
+                    result = {"success": False, "error": "Signed execution outcome is unverified"}
+                else:
+                    result = _normalize_job_result(observed)
+                state = "success" if result.get("success") is True else "failed"
+            except Exception:
+                result = {"success": False, "error": "Worker execution failed"}
+            finally:
+                with _JOB_ADMISSION_LOCK:
+                    try:
+                        event = {"type": job_type, "status": state, "result": result,
+                                 "ts": time.time()}
+                        if execution_id is not None:
+                            event["execution_id"] = execution_id
+                        record_job(event)
+                        if execution_id is not None:
+                            if __package__:
+                                from .agent_parts.execution_authorization import persist_execution_result
+                            else:
+                                from agent_parts.execution_authorization import persist_execution_result
+                            persist_execution_result(execution_id, state, result)
+                        # Only a successful or explicitly read-only operation
+                        # releases the fence. Failed/uncertain mutation stays
+                        # fenced until independently reconciled.
+                        reboot_pending = (result.get("reboot_scheduled") is True or
+                                          result.get("status") in ("reboot_scheduled", "shutdown_scheduled"))
+                        if not reboot_pending and (state == "success" or result.get("execution_performed") is False):
+                            _release_execution_fence(fence)
+                    except Exception:
+                        state = "failed"
+                        result = {"success": False, "error": "Durable result or fence release failed",
+                                  "reconciliation_required": True}
+                    JOB_STATUS.update(state=state, last_result=result, progress=100)
+
+        try:
+            threading.Thread(target=wrapper).start()
+        except Exception:
+            # No thread started, so no mutation occurred.
+            if fence:
+                try:
+                    _release_execution_fence(fence)
+                except OSError:
+                    pass
+            JOB_STATUS.update(state="failed", progress=100,
+                              last_result={"success": False, "error": "Worker could not start"})
+            return False, "Worker could not start"
     return True, "Job started"
 
 
@@ -763,9 +857,33 @@ def _restore_windows_backup_manifest(path, target_override=None):
         "attempts": attempts,
     }
 
-def _rollback_snapshot(name):
+def _package_inventory_fingerprint(packages, windows=False):
+    """Canonical package/version multiset; incomplete observations are invalid."""
+    from collections import Counter
+
+    if not isinstance(packages, list) or not packages:
+        raise ValueError("Package inventory is empty or invalid")
+    entries = []
+    for package in packages:
+        if not isinstance(package, dict):
+            raise ValueError("Invalid package inventory entry")
+        identity = _windows_package_identity(package) if windows else package.get("name")
+        version = package.get("version")
+        if not identity or not isinstance(version, str) or not version.strip():
+            raise ValueError("Package identity or version missing")
+        entries.append((identity, version.strip()))
+    return Counter(entries)
+
+
+def _verify_package_rollback(expected):
+    # Query fresh state after mutation. A zero exit code alone is insufficient.
+    actual = _package_inventory_fingerprint(pkg_mgr.list_installed(), windows=IS_WINDOWS)
+    return actual == expected
+
+
+def _rollback_snapshot(name, expected_sha256=None):
     snap_dir = os.path.join(SNAPSHOT_DIR, name)
-    result = {"name": name, "success": False, "steps": []}
+    result = {"name": name, "success": False, "verified": False, "steps": []}
     if not os.path.isdir(snap_dir):
         result["error"] = f"Snapshot '{name}' not found"
         return result
@@ -776,16 +894,29 @@ def _rollback_snapshot(name):
             with open(meta_path) as f:
                 meta = json.load(f)
         if meta.get("mode") == "full_system":
+            if expected_sha256 is not None:
+                result["error"] = "Package recovery authorization cannot authorize system restore"
+                return result
             r = _restore_full_snapshot(meta, snap_dir)
             result["steps"].append(r)
-            result["success"] = r.get("success", False)
+            result["restore_initiated"] = r.get("success") is True
+            result["error"] = "Independent post-restore verification required"
             return result
 
-        pkg_mgr.refresh()
         packages_file = os.path.join(snap_dir, "packages.json")
         if os.path.exists(packages_file):
-            with open(packages_file) as f:
-                old_pkgs = json.load(f)
+            if expected_sha256 is not None and (
+                    os.path.islink(snap_dir) or os.path.islink(packages_file)):
+                result["error"] = "Recovery snapshot must not be a symbolic link"
+                return result
+            with open(packages_file, "rb") as f:
+                package_bytes = f.read()
+            if expected_sha256 is not None and hashlib.sha256(package_bytes).hexdigest() != expected_sha256:
+                result["error"] = "Authorized snapshot digest mismatch"
+                return result
+            old_pkgs = json.loads(package_bytes)
+            expected = _package_inventory_fingerprint(old_pkgs, windows=IS_WINDOWS)
+            pkg_mgr.refresh()
             if IS_WINDOWS:
                 current_pkgs = pkg_mgr.list_installed()
                 desired = {
@@ -838,11 +969,11 @@ def _rollback_snapshot(name):
                         )
 
                 result["warnings"] = warnings
-                result["success"] = failures == 0
-                if failures:
-                    result["error"] = (
-                        f"{failures} Windows package rollback action(s) failed"
-                    )
+                result["verified"] = failures == 0 and not warnings and _verify_package_rollback(expected)
+                result["success"] = result["verified"]
+                if not result["verified"]:
+                    result["error"] = "Windows package rollback did not verify the complete snapshot inventory"
+                record_job({"type": "rollback", **result})
                 return result
             # Build a list of "name=version" targets to downgrade/reinstall to snapshot state
             if isinstance(pkg_mgr, AptManager):
@@ -886,7 +1017,14 @@ def _rollback_snapshot(name):
                     result["success"] = True
             else:
                 result["error"] = "Rollback not supported for this package manager"
+            if result["success"]:
+                result["verified"] = _verify_package_rollback(expected)
+                result["success"] = result["verified"]
+                if not result["verified"]:
+                    result["error"] = "Restored package inventory differs from snapshot"
     except Exception as e:
+        result["success"] = False
+        result["verified"] = False
         result["error"] = str(e)
     record_job({"type": "rollback", **result})
     return result

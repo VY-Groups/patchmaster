@@ -1,0 +1,145 @@
+# Agent execution safety
+
+Patch dry runs now return a read-only plan, not a simulated installation.
+Invalid or duplicate package selections are rejected rather than silently
+becoming a fleet-wide upgrade. Arbitrary scripts/flags and unverified
+package holds are refused at the patch endpoint. Required package snapshots
+must report a nonempty captured inventory before mutation. The agent verifies
+requested packages are present after execution.
+
+The worker admission lock and exclusive local patch-execution.active marker
+prevent simultaneous patch workers and automatic replay after process
+interruption. The marker is removed only after persisted successful or
+explicitly non-mutating results. A failed/interrupted mutation requires
+operator reconciliation; do not delete the marker until the endpoint and
+job outcome have been independently verified. This is not distributed
+agent-side signed lease fencing: other mutation endpoints still need a
+unified authorization path, and local state durability needs acceptance
+on Windows and Linux.
+
+
+## Shared worker fence and signed recovery admission
+
+All asynchronous workers now share the legacy crash-fence pathname. A failed
+worker or scheduled reboot/shutdown retains the fence; resetting the status
+does not clear it. POSIX directory entries are synced. Operators must reconcile
+interrupted effects before clearing a fence; this is not automatic reboot
+recovery. Other synchronous mutation routes are not yet covered.
+
+Direct package recovery requires a short-lived Ed25519 authorization from an
+independent authority. Provision a unique PM_AGENT_EXECUTION_ID and a base64
+raw 32-byte PM_AGENT_RECOVERY_PUBLIC_KEY through protected agent configuration.
+The signed body binds the operation, identity, explicit snapshot name, SHA-256
+of packages.json, a random 32-hex nonce, issuance and expiry (maximum 300 seconds).
+See recovery_authorization.canonical for the domain-separated encoding.
+Nonce consumption precedes mutation and survives restart. A failed or
+unverified result retains the shared fence. No controller issuer, key rotation,
+trusted deployment provisioning or signed recovery-report exchange is included
+yet. Upload/URL restore is refused until a signed artifact workflow exists.
+Full-system restore initiation is not verified recovery. Legacy backup and
+other synchronous mutation paths remain separate outstanding acceptance gates.
+
+
+## Controller direct patch grants (v1)
+
+Real /patch/execute requests require an Ed25519 controller grant, binding
+the full JSON payload, registered agent identity, administrator identity,
+stable execution ID and a validity interval of at most five minutes.
+The controller requires a unique registered host, active OS patch license,
+per-host token and a configured HTTPS destination with certificate/IP
+verification. No alternate-port retry after uncertain admission.
+
+Protected controller configuration: PM_AGENT_EXECUTION_SIGNING_KEY is a
+base64 raw Ed25519 seed (separate from evidence/recovery keys).
+PM_AGENT_EXECUTION_TLS_MAP is a JSON object keyed by registered agent ID,
+with ip, port and absolute ca_file fields for an independently provisioned
+TLS listener or secured local TLS termination. Agent configuration:
+PM_AGENT_EXECUTION_ID and PM_AGENT_EXECUTION_PUBLIC_KEY (base64 raw key).
+Provision state directory permissions and distinct trust keys out of band.
+There is no self-signed trust-on-first-use or automatic key distribution.
+
+Clients must provide a stable lowercase 32-hex execution_id per intended
+operation and reuse it on retries. Durable consumption happens before the
+worker starts. Duplicate IDs are refused, not executed again. Do not
+discard consumption markers on ordinary restart. A lost acknowledgement
+is uncertain, not permission to generate another ID.
+
+Legacy real server-side patch workflow is refused pending signed artifact
+and correlated result integration. Direct administrator authorization is
+not independent two-person rollout approval. Other mutation endpoints,
+UI migration, key lifecycle, authenticated correlated result retrieval
+and real TLS/OS acceptance remain pending.
+
+
+## Correlated execution evidence
+
+The controller reserves an execution ID in PostgreSQL and commits the
+host, tenant, requester and signed payload digest before its first HTTPS
+mutation request. A repeated ID is refused even if no response was
+received. The administrator reads /api/agent/{host_ip}/patch/executions/{id}
+rather than redispatching. The agent result is persisted atomically before
+fence release and can be retrieved after process restart. It is available
+only via the registered host token; the controller verifies host identity,
+payload digest, and the configured TLS destination. A missing observation
+remains uncertain. Reboot initiation is not successful post-reboot
+verification. These are TLS-authenticated receipts, not independently
+signed recovery attestations. No automatic retry or fence clearing occurs.
+
+
+## Signed offline artifacts
+
+Offline install now requires an explicit nonempty list of names, sizes and
+SHA-256 digests signed by an independent artifact authority (configured
+PM_AGENT_ARTIFACT_PUBLIC_KEY at controller and agent). The operation is
+offline_install in the same versioned execution grant format. Both ends
+verify the grant, and the agent stages exact verified bytes under the
+protected state directory before requiring a successful package snapshot.
+The controller never signs caller uploads. Reuse the durable execution
+status endpoint for offline outcomes. Upload and cleanup, snapshot
+create/delete, queue changes and package-cache refresh share the crash
+fence. Other synchronous mutation APIs and backup worker are not yet
+unified. Artifact signing UI, automatic artifact distribution, backup
+artifact restore and independent post-reboot attestation remain pending.
+
+
+The signed execution panel now reserves a browser-local reference before
+dispatch and reads correlated outcomes by ID; it does not retry after
+lost acknowledgements. The controller's PostgreSQL reservation remains
+authoritative. Browser storage is not a distributed operator lock or a
+substitute for controller-side reconciliation. The legacy unsigned
+download-and-install UI is not enabled for mutation. Offline manifests
+are imported from an independent authority, not generated from the
+operator's arbitrary file selection.
+
+
+## Independently attested post-reboot fence reconciliation
+
+New signed executions bind their admission to a unique durable fence ID and
+Linux kernel boot ID. After a different actual boot, an authenticated
+execution read can expose a reconciliation challenge. A separate independent
+verifier key (PM_AGENT_RECONCILIATION_PUBLIC_KEY) must sign that exact challenge,
+a report digest and affirmative quiescence, inventory, service, data and
+recovery evidence checks. The controller admin forwards the attestation
+through /api/agent/{host_ip}/patch/executions/{id}/reconcile over verified
+HTTPS. The agent durably consumes the fence-specific attestation before
+releasing only the matched fence. It does not change historical execution
+success or execute another job. Same-boot recovery, legacy fences, Windows
+boot identity, actual verifier provisioning, and real reboot acceptance
+remain gated. An interrupted reconciliation requires manual review.
+
+
+## Signed isolated backup artifact recovery
+
+The old arbitrary-path live backup restore endpoint is no longer admitted.
+An administrator must select a successful explicit backup log and submit an
+independently signed backup_recovery grant containing config/log IDs, stable
+execution ID and the exact file name, size and digest. Controller reservation
+and verified HTTPS are required; agent verifies with PM_AGENT_RECOVERY_PUBLIC_KEY.
+Provision disjoint protected PM_AGENT_BACKUP_RECOVERY_INBOX and
+PM_AGENT_BACKUP_RECOVERY_OUTPUT directories on the endpoint. Recovery copies
+only verified bytes into a new execution-specific directory, then verifies
+the published file; it never extracts archives or overwrites live paths.
+The result explicitly identifies isolated_artifact_copy, not database,
+service or full-system recovery. Backup workers share the execution fence.
+Automatic artifact transfer, real isolated target provisioning, database/VM
+restore and independent health acceptance remain separate gates.

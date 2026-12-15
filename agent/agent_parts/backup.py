@@ -8,7 +8,6 @@ import os
 import shutil
 import subprocess
 import tarfile
-import threading
 import time
 import zipfile
 from datetime import datetime
@@ -225,6 +224,7 @@ def trigger_backup():
                 duration_seconds=max(time.time() - started_at, 0.0),
                 file_size_bytes=_hub._path_size_bytes(dest),
             )
+            return {"success": True}
         except Exception as e:
             _hub.logger.error(f"Backup job failed: {e}")
             _hub._report_backup_result(
@@ -235,6 +235,7 @@ def trigger_backup():
                 file_size_bytes=_hub._path_size_bytes(dest),
                 message=str(e),
             )
+            return {"success": False, "error": "Backup execution interrupted"}
 
     if not dest:
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -250,8 +251,10 @@ def trigger_backup():
         if b_type == "full_system":
             dest += ".json" if _hub.IS_WINDOWS else ".tar.gz"
 
-    # Start in background thread
-    threading.Thread(target=run_backup_task, args=(data, dest), daemon=True).start()
+    # Backup retention can delete recovery artifacts. Share the worker fence.
+    ok, msg = _hub.run_async_job("backup", run_backup_task, data, dest)
+    if not ok:
+        return jsonify({"error": msg}), 409
 
     return jsonify(
         {
@@ -265,92 +268,27 @@ def trigger_backup():
 @_hub.app.route("/backup/restore", methods=["POST"])
 @_hub._require_auth
 def restore_backup():
-    """Restore a backup file to a target path.
+    """Recover exact authorized backup bytes to an isolated directory."""
+    from .execution_authorization import verified_grant, consume_grant
+    from .backup_recovery import validate_payload, recover_artifact
 
-    Accepts JSON body:
-      - source_path: path to the backup file/directory on this host
-      - target_path: destination path to restore to (defaults to source_path from config)
-      - backup_type: 'file', 'database', 'live', etc. (optional, inferred from extension)
-    """
-    data = request.get_json(silent=True) or {}
-    source_path = data.get("source_path") or data.get("storage_path") or ""
-    target_path = data.get("target_path") or source_path
-
-    if not source_path:
-        return jsonify({"error": "source_path is required"}), 400
-
-    manifest, manifest_path = (
-        _hub._resolve_windows_restore_manifest(source_path) if _hub.IS_WINDOWS else (None, None)
-    )
-
-    # Restore is a privileged backend-mediated operation. Accept only local,
-    # absolute filesystem paths and let archive extraction safety enforce that
-    # members stay under the chosen target root.
-    for label, path_value in (("source_path", source_path),):
-        if "://" in path_value:
-            return jsonify({"error": f"{label} must be a local filesystem path"}), 400
-        if not os.path.isabs(path_value):
-            return jsonify({"error": f"{label} must be an absolute path"}), 400
-
-    if not os.path.exists(source_path):
-        return jsonify({"error": f"source_path not found: {source_path}"}), 404
-
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "Signed backup artifact recovery required"}), 400
+    payload = {key: value for key, value in data.items() if key != "authorization"}
     try:
-        if manifest:
-            backup_target_override = (
-                str(data.get("backup_target") or "").strip() or None
-            )
-            if backup_target_override and "://" in backup_target_override:
-                return jsonify(
-                    {"error": "backup_target must be a local drive letter or UNC path"}
-                ), 400
-            result = _hub._restore_windows_backup_manifest(
-                manifest_path, target_override=backup_target_override
-            )
-            if not result.get("success"):
-                return jsonify(result), 500
-            _hub.logger.info("Windows backup restore completed from %s", source_path)
-            return jsonify(
-                {
-                    "status": "success",
-                    "source": source_path,
-                    "backup_target": result.get("backup_target"),
-                    "version": result.get("version"),
-                    "attempts": result.get("attempts", []),
-                }
-            )
-
-        if "://" in target_path:
-            return jsonify(
-                {"error": "target_path must be a local filesystem path"}
-            ), 400
-        if not os.path.isabs(target_path):
-            return jsonify({"error": "target_path must be an absolute path"}), 400
-
-        if os.path.isdir(source_path):
-            if os.path.exists(target_path):
-                if os.path.isdir(target_path):
-                    shutil.rmtree(target_path)
-                else:
-                    os.remove(target_path)
-            shutil.copytree(source_path, target_path)
-        elif source_path.endswith(".zip"):
-            os.makedirs(target_path, exist_ok=True)
-            with zipfile.ZipFile(source_path, "r") as zf:
-                _hub._safe_extract_zip(zf, target_path)
-        elif source_path.endswith((".tar.gz", ".tgz")):
-            os.makedirs(target_path, exist_ok=True)
-            with tarfile.open(source_path, "r:gz") as tf:
-                _hub._safe_extract_tar(tf, target_path)
-        else:
-            os.makedirs(os.path.dirname(os.path.abspath(target_path)), exist_ok=True)
-            shutil.copy2(source_path, target_path)
-
-        _hub.logger.info(f"Restore completed: {source_path} -> {target_path}")
-        return jsonify(
-            {"status": "success", "source": source_path, "target": target_path}
-        )
-    except Exception as e:
-        _hub.logger.error(f"Restore failed: {e}")
-        return jsonify({"error": str(e)}), 500
-
+        validate_payload(payload)
+    except ValueError:
+        return jsonify({"error": "Explicit signed backup artifact required"}), 409
+    grant = data.get("authorization")
+    body = verified_grant(payload, grant, operation="backup_recovery")
+    if body is None:
+        return jsonify({"error": "Independent backup recovery authorization required"}), 403
+    ok, msg = _hub.run_async_job(
+        "backup_recovery", recover_artifact, payload,
+        execution_admission=lambda: consume_grant(payload, grant, operation="backup_recovery"),
+    )
+    if not ok:
+        return jsonify({"error": msg}), 409
+    return jsonify({"status": "started", "job": "backup_recovery",
+                    "execution_id": body["execution_id"]})

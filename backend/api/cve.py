@@ -20,7 +20,7 @@ from fastapi import (
 import jwt
 from jwt import InvalidTokenError
 from pydantic import BaseModel
-from sqlalchemy import select, func, delete, or_
+from sqlalchemy import select, func, delete, or_, true
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -32,7 +32,7 @@ from auth import (
     SECRET_KEY,
     ALGORITHM,
 )
-from models.db_models import CVE, HostCVE, Host, Severity, User, UserRole
+from models.db_models import CVE, HostCVE, Host, Severity, User, UserRole, Vulnerability, ExploitSignal
 import httpx
 from datetime import timedelta
 from threading import Lock
@@ -68,6 +68,23 @@ from openpyxl import load_workbook
 
 router = APIRouter(prefix="/api/cve", tags=["cve"])
 CVE_ID_PATTERN = re.compile(r"\bCVE-\d{4}-\d{4,7}\b", re.IGNORECASE)
+
+
+def _host_scope(user: User):
+    # Tenant membership is not yet implemented. Do not infer membership
+    # from a client header: only global platform admins see assigned hosts.
+    return true() if user.role == UserRole.admin else Host.tenant_id.is_(None)
+
+
+def _mapping_scope(user: User):
+    return HostCVE.host.has(_host_scope(user))
+
+
+async def _visible_host(db: AsyncSession, user: User, host_id: int):
+    host = (await db.execute(select(Host).where(Host.id == host_id, _host_scope(user)))).scalar_one_or_none()
+    if host is None:
+        raise HTTPException(404, "Host not found")
+    return host
 
 
 # --- Schemas ---
@@ -184,7 +201,7 @@ async def list_cves(
     for c in cves:
         affected = (
             await db.scalar(
-                select(func.count()).select_from(HostCVE).where(HostCVE.cve_id == c.id)
+                select(func.count()).select_from(HostCVE).where(HostCVE.cve_id == c.id, _mapping_scope(user))
             )
             or 0
         )
@@ -192,7 +209,7 @@ async def list_cves(
             await db.scalar(
                 select(func.count())
                 .select_from(HostCVE)
-                .where(HostCVE.cve_id == c.id, HostCVE.status == "patched")
+                .where(HostCVE.cve_id == c.id, HostCVE.status == "patched", _mapping_scope(user))
             )
             or 0
         )
@@ -234,13 +251,13 @@ async def cve_stats(
 
     open_vulns = (
         await db.scalar(
-            select(func.count()).select_from(HostCVE).where(HostCVE.status == "active")
+            select(func.count()).select_from(HostCVE).where(HostCVE.status == "active", _mapping_scope(user))
         )
         or 0
     )
     patched_vulns = (
         await db.scalar(
-            select(func.count()).select_from(HostCVE).where(HostCVE.status == "patched")
+            select(func.count()).select_from(HostCVE).where(HostCVE.status == "patched", _mapping_scope(user))
         )
         or 0
     )
@@ -329,7 +346,7 @@ async def export_cve_report(
         )
 
     result = await db.execute(
-        select(HostCVE).options(selectinload(HostCVE.cve), selectinload(HostCVE.host))
+        select(HostCVE).where(_mapping_scope(authed_user)).options(selectinload(HostCVE.cve), selectinload(HostCVE.host))
     )
     mappings = result.scalars().all()
 
@@ -373,6 +390,109 @@ async def export_cve_report(
     )
 
 
+class IntelligenceSyncRequest(BaseModel):
+    source: str
+    since: Optional[str] = None
+    cve_ids: list[str] = []
+
+
+@router.post("/intel/sync")
+async def sync_vulnerability_intelligence(
+    body: IntelligenceSyncRequest,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(require_role(UserRole.admin)),
+):
+    from feed_ingestion import EPSSSource, FeedError, KEVSource, NVDSource, VulnSourcePlugin, sync_source
+
+    if not _check_rate_limit():
+        raise HTTPException(429, "Feed synchronization rate limit exceeded")
+    try:
+        plugin: VulnSourcePlugin
+        if body.source == "nvd":
+            plugin = NVDSource()
+        elif body.source == "kev":
+            plugin = KEVSource()
+        elif body.source == "epss":
+            plugin = EPSSSource(body.cve_ids)
+        else:
+            raise FeedError("Unsupported intelligence source")
+        result = await sync_source(plugin, db, body.since)
+        await db.commit()
+        return result
+    except FeedError as exc:
+        await db.rollback()
+        raise HTTPException(422, str(exc)) from None
+    except httpx.HTTPError:
+        await db.rollback()
+        raise HTTPException(502, "Vulnerability intelligence feed unavailable") from None
+
+
+@router.get("/intel/risk")
+async def host_risk_intelligence(
+    host_id: Optional[int] = None,
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0, le=1000000),
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    from risk_score import compute_pmrs
+    import math
+
+    if host_id is not None:
+        await _visible_host(db, user, host_id)
+    query = (
+        select(HostCVE, Host, CVE, Vulnerability)
+        .join(Host, Host.id == HostCVE.host_id)
+        .join(CVE, CVE.id == HostCVE.cve_id)
+        .outerjoin(Vulnerability, Vulnerability.cve_id == CVE.id)
+        .where(HostCVE.status == "active", _host_scope(user))
+    )
+    if host_id is not None:
+        query = query.where(Host.id == host_id)
+    total = await db.scalar(select(func.count()).select_from(query.subquery())) or 0
+    rows = (await db.execute(query.order_by(CVE.cvss_score.desc().nullslast(), Host.id, CVE.id)
+                             .offset(offset).limit(limit))).all()
+    ids = {vuln.id for _, _, _, vuln in rows if vuln is not None}
+    signals: dict = {}
+    if ids:
+        observed = (await db.execute(select(ExploitSignal).where(
+            ExploitSignal.vulnerability_id.in_(ids),
+            ExploitSignal.source.in_(["kev", "epss"]),
+        ).order_by(ExploitSignal.as_of.desc().nullslast(), ExploitSignal.id.desc()))).scalars().all()
+        for signal in observed:
+            signals.setdefault((signal.vulnerability_id, signal.source), signal)
+    items = []
+    for mapping, host, cve, vuln in rows:
+        factors = {}
+        severity = vuln.cvss_score if vuln is not None and vuln.cvss_score is not None else cve.cvss_score
+        if isinstance(severity, (int, float)) and not isinstance(severity, bool) and math.isfinite(severity) and 0 <= severity <= 10:
+            factors["severity"] = float(severity)
+        kev = signals.get((vuln.id, "kev")) if vuln is not None else None
+        epss = signals.get((vuln.id, "epss")) if vuln is not None else None
+        if kev is not None and kev.known_exploited == "true":
+            factors["known_exploited"] = True
+        # Old or missing EPSS is unknown, not a current zero probability.
+        if epss is not None and epss.as_of is not None and 0 <= (_utcnow() - epss.as_of).total_seconds() <= 7 * 86400:
+            value = epss.exploit_likelihood
+            if isinstance(value, (int, float)) and math.isfinite(value) and 0 <= value <= 1:
+                factors["exploit_likelihood"] = float(value)
+        score = compute_pmrs(factors)
+        items.append({
+            "host_id": host.id, "hostname": host.hostname, "cve_id": cve.id,
+            "title": (vuln.title if vuln is not None else None) or cve.description,
+            "package_name": mapping.package_name, "current_version": mapping.current_version,
+            "reported_fixed_version": mapping.fixed_version,
+            "compatibility": "unverified",
+            "kev": "known_exploited" if factors.get("known_exploited") else "unknown",
+            "epss": factors.get("exploit_likelihood"),
+            "epss_as_of": epss.as_of.isoformat() + "Z" if epss is not None and epss.as_of else None,
+            "pmrs": score,
+        })
+    items.sort(key=lambda item: (item["kev"] != "known_exploited", -item["pmrs"]["score"], item["cve_id"], item["host_id"]))
+    return {"items": items, "total": total, "offset": offset, "limit": limit,
+            "ranking_scope": "current_page", "correlation": "existing_host_cve_mapping"}
+
+
 @router.get("/{cve_id}")
 async def get_cve(
     cve_id: str,
@@ -384,7 +504,7 @@ async def get_cve(
         raise HTTPException(404, "CVE not found")
     result = await db.execute(
         select(HostCVE)
-        .where(HostCVE.cve_id == cve_id)
+        .where(HostCVE.cve_id == cve_id, _mapping_scope(user))
         .options(selectinload(HostCVE.host))
     )
     host_cves = result.scalars().all()
@@ -550,7 +670,7 @@ async def import_cves(
                     )
                 )
             if conds:
-                host_result = await db.execute(select(Host).where(or_(*conds)))
+                host_result = await db.execute(select(Host).where(or_(*conds), _host_scope(user)))
                 hosts_found = host_result.scalars().all()
                 for host in hosts_found:
                     hc = await db.get(HostCVE, (host.id, row["cve_id"]))
@@ -588,9 +708,7 @@ async def map_cve_to_host(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(require_role(UserRole.admin, UserRole.operator)),
 ):
-    host = await db.get(Host, data.host_id)
-    if not host:
-        raise HTTPException(404, "Host not found")
+    host = await _visible_host(db, user, data.host_id)
     cve = await db.get(CVE, data.cve_id)
     if not cve:
         raise HTTPException(404, "CVE not found")
@@ -599,6 +717,7 @@ async def map_cve_to_host(
         raise HTTPException(400, "Mapping already exists")
     hc = HostCVE(host_id=data.host_id, cve_id=data.cve_id, status="active")
     db.add(hc)
+    await db.flush()
     host.cve_count = (
         await db.scalar(
             select(func.count())
@@ -618,10 +737,12 @@ async def mark_patched(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(require_role(UserRole.admin, UserRole.operator)),
 ):
+    await _visible_host(db, user, host_id)
     hc = await db.get(HostCVE, (host_id, cve_id))
     if not hc:
         raise HTTPException(404, "Mapping not found")
     hc.status = "patched"
+    await db.flush()
     host = await db.get(Host, hc.host_id)
     if host:
         host.cve_count = (
@@ -643,9 +764,7 @@ async def host_cves(
     user: User = Depends(get_current_user),
 ):
     """Get all CVEs for a specific host."""
-    host = await db.get(Host, host_id)
-    if not host:
-        raise HTTPException(404, "Host not found")
+    host = await _visible_host(db, user, host_id)
     result = await db.execute(
         select(HostCVE)
         .where(HostCVE.host_id == host_id)
@@ -695,13 +814,17 @@ async def filter_security_packages(
     packages = body.get("packages", [])
     severity_threshold = body.get("severity_threshold", "low")
 
-    if not host_id or not packages:
-        raise HTTPException(400, "host_id and packages required")
+    if isinstance(host_id, str) and host_id.isdigit():
+        host_id = int(host_id)
+    if (type(host_id) is not int or host_id <= 0 or not isinstance(packages, list)
+            or not 1 <= len(packages) <= 10000
+            or any(not isinstance(pkg, str) or not pkg or len(pkg) > 200 for pkg in packages)
+            or len(set(packages)) != len(packages)
+            or severity_threshold not in {"low", "medium", "high", "critical"}):
+        raise HTTPException(400, "Valid host ID, package selection and severity threshold required")
 
     # Get host to determine OS
-    host = await db.get(Host, host_id)
-    if not host:
-        raise HTTPException(404, "Host not found")
+    host = await _visible_host(db, user, host_id)
 
     # Map OS to family for CVE lookup
     os_family_map = {
@@ -735,37 +858,24 @@ async def filter_security_packages(
     severity_scores = {"low": 0.1, "medium": 4.0, "high": 7.0, "critical": 9.0}
     min_score = severity_scores.get(severity_threshold, 0.1)
 
-    # Query CVE database for each package
-    security_packages = []
-    cve_details = {}
-
-    for pkg in packages:
-        # Query CVEs for this package on this OS family
-        result = await db.execute(
-            select(CVE)
-            .where(
-                or_(
-                    CVE.affected_products.ilike(f"%{pkg}%"),
-                    CVE.description.ilike(f"%{pkg}%"),
-                ),
-                CVE.cvss_score >= min_score,
-            )
-            .limit(10)
-        )
-        cves = result.scalars().all()
-
-        if cves:
-            security_packages.append(pkg)
-            cve_details[pkg] = [
-                {
-                    "cve_id": cve.id,
-                    "severity": cve.severity.value,
-                    "score": cve.cvss_score,
-                    "description": cve.description[:200] if cve.description else "",
-                }
-                for cve in cves
-            ]
-
+    # Only explicit active mappings for this authorized host are eligible.
+    # A substring in a CVE description is not package applicability evidence.
+    rows = (await db.execute(select(HostCVE, CVE)
+            .join(CVE, CVE.id == HostCVE.cve_id)
+            .where(HostCVE.host_id == host.id, HostCVE.status == "active",
+                   HostCVE.package_name.in_(packages),
+                   CVE.cvss_score >= min_score))).all()
+    cve_details: dict = {}
+    for mapping, cve in rows:
+        if not mapping.current_version or not mapping.fixed_version:
+            continue
+        # These are recorded claims, not a verified native repository plan.
+        cve_details.setdefault(mapping.package_name, []).append({
+            "cve_id": cve.id, "severity": cve.severity.value,
+            "score": cve.cvss_score, "recorded_current_version": mapping.current_version,
+            "recorded_fixed_version": mapping.fixed_version,
+        })
+    security_packages = [pkg for pkg in packages if pkg in cve_details]
     return {
         "security_packages": security_packages,
         "cve_details": cve_details,
@@ -773,6 +883,8 @@ async def filter_security_packages(
         "total_count": len(packages),
         "os_family": os_family,
         "severity_threshold": severity_threshold,
+        "selection_basis": "recorded_host_mapping",
+        "compatibility": "unverified",
     }
 
 
@@ -789,7 +901,17 @@ async def sync_cves_from_nvd(
 ):
     source_name = (source or "nvd").strip().lower()
     if source_name == "cis":
+        from urllib.parse import urlsplit
         cis_url = (url or "https://www.cisecurity.org/advisories").strip()
+        try:
+            parsed = urlsplit(cis_url)
+            trusted = (parsed.scheme == "https" and parsed.hostname == "www.cisecurity.org"
+                       and parsed.port in (None, 443) and not parsed.username and not parsed.password
+                       and not parsed.query and not parsed.fragment and parsed.path.startswith("/advisories"))
+        except ValueError:
+            trusted = False
+        if not trusted:
+            raise HTTPException(400, "Unapproved CIS advisory URL")
         cis_username = (payload.cis_username if payload else None) or os.environ.get(
             "CIS_USERNAME", ""
         )
@@ -799,7 +921,7 @@ async def sync_cves_from_nvd(
         cis_username = cis_username.strip()
         cis_password = cis_password.strip()
         try:
-            async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
+            async with httpx.AsyncClient(timeout=30, follow_redirects=False, trust_env=False) as client:
                 auth = (
                     httpx.BasicAuth(cis_username, cis_password)
                     if cis_username and cis_password

@@ -98,6 +98,9 @@ class StorageTestRequest(BaseModel):
 class RestoreRequest(BaseModel):
     backup_log_id: Optional[int] = None
     target_path: Optional[str] = None
+    execution_id: Optional[str] = None
+    artifact: Optional[dict] = None
+    authorization: Optional[dict] = None
 
 
 class AgentBackupUpdate(BaseModel):
@@ -473,53 +476,42 @@ async def restore_backup(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_role(UserRole.admin, UserRole.operator))
 ):
-    result = await db.execute(select(BackupConfig).where(BackupConfig.id == config_id))
-    config = result.scalar_one_or_none()
-    if not config:
-        raise HTTPException(status_code=404, detail="Config not found")
+    from execution_authority import authorized_backup_request
+    from api.agent_proxy import _dispatch_reserved_execution
 
-    host_result = await db.execute(select(Host).where(Host.id == config.host_id))
-    host = host_result.scalar_one_or_none()
-    if not host:
-         raise HTTPException(status_code=404, detail="Host not found")
-
-    log_obj = None
-    if body.backup_log_id:
-        log_res = await db.execute(select(BackupLog).where(BackupLog.id == body.backup_log_id, BackupLog.config_id == config_id))
-        log_obj = log_res.scalar_one_or_none()
-        if not log_obj:
-            raise HTTPException(404, "Backup log not found")
-        if log_obj.status != JobStatus.success:
-            raise HTTPException(409, "Selected backup has not completed successfully")
-    else:
-        log_res = await db.execute(
-            select(BackupLog)
-            .where(BackupLog.config_id == config_id, BackupLog.status == JobStatus.success)
-            .order_by(desc(BackupLog.started_at))
-            .limit(1)
-        )
-        log_obj = log_res.scalar_one_or_none()
-        if not log_obj:
-            raise HTTPException(404, "No successful backups available to restore")
-
-    url = f"http://{host.ip}:{AGENT_PORT}/backup/restore"
-    payload = {
-        "config_id": config.id,
-        "log_id": log_obj.id,
-        "storage_type": getattr(config, "storage_type", "local"),
-        "storage_config": decrypt_json_field(getattr(config, "storage_config", {}) or {}),
-        "storage_path": config.storage_path,
-        "source_path": (str(log_obj.output or "").strip() or config.storage_path),
-        "target_path": body.target_path or config.source_path,
-    }
+    if current_user.role != UserRole.admin:
+        raise HTTPException(403, "Signed recovery requires an administrator")
+    if (body.target_path is not None or body.backup_log_id is None
+            or not body.execution_id or body.artifact is None or body.authorization is None):
+        raise HTTPException(409, "Independent signed isolated artifact recovery required")
+    config = await db.get(BackupConfig, config_id)
+    if config is None:
+        raise HTTPException(404, "Config not found")
+    host = await db.get(Host, config.host_id)
+    if host is None:
+        raise HTTPException(404, "Host not found")
+    log_obj = (await db.execute(select(BackupLog).where(
+        BackupLog.id == body.backup_log_id, BackupLog.config_id == config_id,
+        BackupLog.status == JobStatus.success,
+    ))).scalar_one_or_none()
+    if log_obj is None:
+        raise HTTPException(409, "Successful explicit backup log required")
+    # The selected backup record must identify the exact artifact name.
+    # Handle both Windows and POSIX paths without resolving controller paths.
+    import ntpath
+    recorded = str(log_obj.output or "").strip()
+    if not recorded or ntpath.basename(recorded) != body.artifact.get("name"):
+        raise HTTPException(409, "Backup artifact does not match selected log")
+    if type(body.artifact.get("size")) is not int or body.artifact["size"] != log_obj.file_size_bytes:
+        raise HTTPException(409, "Backup artifact size does not match selected log")
+    payload = {"execution_id": body.execution_id, "config_id": config_id,
+               "backup_log_id": body.backup_log_id, "artifact": body.artifact,
+               "authorization": body.authorization}
     try:
-        async with httpx.AsyncClient(timeout=20.0) as client:
-            resp = await client.post(url, json=payload, headers=_agent_auth_headers(host))
-            if resp.status_code >= 400:
-                raise HTTPException(resp.status_code, resp.text)
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(500, f"Failed to trigger restore: {e}")
+        request_body, url, tls, headers = authorized_backup_request(
+            host, payload, requester_id=current_user.id)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from None
+    return await _dispatch_reserved_execution(
+        db, host, current_user, request_body, url, tls, headers)
 
-    return {"ok": True, "message": "Restore triggered", "log_id": log_obj.id}

@@ -86,7 +86,8 @@ def test_rollback_snapshot_reconciles_windows_packages(monkeypatch, tmp_path):
     installs = []
     monkeypatch.setattr(agent, "IS_WINDOWS", True)
     monkeypatch.setattr(agent, "SNAPSHOT_DIR", str(tmp_path))
-    monkeypatch.setattr(agent, "pkg_mgr", SimpleNamespace(refresh=lambda: (0, ""), list_installed=lambda: []))
+    observations = iter([[], [{"id": "Git.Git", "name": "Git", "version": "2.45.1"}]])
+    monkeypatch.setattr(agent, "pkg_mgr", SimpleNamespace(refresh=lambda: (0, ""), list_installed=lambda: next(observations)))
     monkeypatch.setattr(agent, "_windows_install_snapshot_package", lambda pkg: installs.append(pkg) or (0, "ok"))
     monkeypatch.setattr(agent, "_windows_remove_snapshot_package", lambda pkg: (0, "ok"))
     monkeypatch.setattr(agent, "record_job", lambda payload: None)
@@ -94,4 +95,30 @@ def test_rollback_snapshot_reconciles_windows_packages(monkeypatch, tmp_path):
     result = agent._rollback_snapshot("snap-one")
 
     assert result["success"] is True
+    assert result["verified"] is True
     assert installs and installs[0]["id"] == "Git.Git"
+
+
+def test_rollback_zero_exit_code_without_restored_inventory_is_not_success(monkeypatch, tmp_path):
+    snapshot_dir = tmp_path / "snap-one"
+    snapshot_dir.mkdir()
+    (snapshot_dir / "meta.json").write_text(json.dumps({"mode": "packages"}))
+    (snapshot_dir / "packages.json").write_text(
+        json.dumps([{"id": "Git.Git", "name": "Git", "version": "2.45.1"}])
+    )
+    monkeypatch.setattr(agent, "IS_WINDOWS", True)
+    monkeypatch.setattr(agent, "SNAPSHOT_DIR", str(tmp_path))
+    monkeypatch.setattr(agent, "pkg_mgr", SimpleNamespace(
+        refresh=lambda: (0, ""), list_installed=lambda: [{"id": "Git.Git", "name": "Git", "version": "2.46.0"}]))
+    monkeypatch.setattr(agent, "_windows_install_snapshot_package", lambda pkg: (0, "ok"))
+    monkeypatch.setattr(agent, "record_job", lambda payload: None)
+    result = agent._rollback_snapshot("snap-one")
+    assert result["success"] is False
+    assert result["verified"] is False
+
+
+def test_empty_inventory_cannot_verify_rollback():
+    import pytest
+    for inventory in ([], None, [{"name": "package"}]):
+        with pytest.raises(ValueError):
+            agent._package_inventory_fingerprint(inventory)
