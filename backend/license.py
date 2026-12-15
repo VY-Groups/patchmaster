@@ -257,7 +257,7 @@ PM2_LICENSE_KEY_PATTERN = re.compile(
 
 def get_mac_addresses() -> List[str]:
     """Get all MAC addresses for current machine interfaces."""
-    macs = []
+    macs: list[str] = []
     if psutil is None:
         return macs
     try:

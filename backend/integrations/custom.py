@@ -385,7 +385,7 @@ def integration(
             else:
                 super(cls, self).__init__(config)
 
-        cls.__init__ = new_init
+        setattr(cls, "__init__", new_init)
         cls.name = name
         cls.description = description
         cls.category = category
