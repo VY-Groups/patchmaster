@@ -336,3 +336,34 @@ network dispatch, and PostgreSQL staged archive input is unbuffered so a
 prefix probe cannot advance the OS-level stdin offset handed to Docker.
 The prior PostgreSQL failure did not expose stderr; this suspected defect
 requires a fresh live run rather than a claimed resolution.
+
+
+## Cold libvirt lifecycle
+
+scripts/run_libvirt_lifecycle.py implements operator-run cold capture and
+isolated transient boot using local qemu:///session or qemu:///system.
+The separate PM_LIBVIRT_LIFECYCLE_PUBLIC_KEY signs host-bound permits in
+domain PatchMaster/libvirt-cold-lifecycle/v1 (NUL then canonical JSON).
+Capture authorizes source VM UUID, exact inactive XML SHA-256 and disk
+size; requires an already powered-off, exclusively quiesced x86_64 BIOS
+guest with one standalone raw file disk under the approved disk root,
+no snapshots, NVRAM or passthrough. It checks source state/configuration
+before and after copying and compares disk contents with qemu-img.
+It does not shut down or modify the source. Operators must prevent
+concurrent source startup and storage writes throughout capture.
+
+Boot authorizes different source/target identities, exact disk permit
+SHA-256 (computed over its canonical signed body), bounded vCPU/memory,
+domain type (qemu or kvm) and a fixed-format PM_RECOVERY_... guest serial
+marker. The separately signed disk permit validates actual bytes. The
+worker generates a fresh guest identity and minimal XML (no original
+guest XML imported), creates a paused transient guest, validates devices
+before resuming, observes a bounded serial marker, and verifies removal.
+Only the matching transient guest may be destroyed. A dedicated offline
+recovery host and nonconcurrent operator control are mandatory. Failure
+leaves evidence and does not authorize retry with the same execution ID.
+The receipt records guest boot observation, not application health or
+independent acceptance. Hosted CI uses a disposable BIOS fixture under
+local unprivileged libvirt with software emulation; hardware KVM,
+multi-disk/UEFI, application health, native Hyper-V and VMware acceptance
+remain distinct requirements.

@@ -139,6 +139,24 @@ jobs:
         env:
           PM_REQUIRE_QEMU_RECOVERY: "1"
 
+  libvirt-lifecycle-recovery:
+    name: Cold libvirt capture and isolated guest boot
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: sudo apt-get update && sudo apt-get install -y qemu-utils qemu-system-x86 libvirt-clients libvirt-daemon libvirt-daemon-driver-qemu
+      - run: pip install -r backend/requirements.txt pytest==9.1.1
+      - name: Start dedicated unprivileged libvirt session and execute lifecycle test
+        working-directory: backend
+        run: |
+          export XDG_RUNTIME_DIR="$RUNNER_TEMP/pm-libvirt-session"
+          install -d -m 700 "$XDG_RUNTIME_DIR"
+          virsh --connect qemu:///session list --all
+          PM_TEST_LIBVIRT_URI=qemu:///session PM_REQUIRE_LIBVIRT_RECOVERY=1 pytest -q tests/test_libvirt_lifecycle.py
+
   mysql-family-recovery:
     name: Isolated recovery (${{ matrix.engine }})
     runs-on: ubuntu-latest
@@ -248,7 +266,7 @@ jobs:
   e2e:
     name: E2E (Playwright)
     runs-on: ubuntu-24.04
-    needs: [lint, backend-tests, security-scan, frontend-build, mysql-family-recovery, kvm-disk-recovery]
+    needs: [lint, backend-tests, security-scan, frontend-build, mysql-family-recovery, kvm-disk-recovery, libvirt-lifecycle-recovery]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
