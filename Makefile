@@ -28,7 +28,7 @@ dev-logs: ## Follow development logs
 # ── Production ───────────────────────────────────────────────────
 
 check-env: ## Verify .env has all required values
-	@test -f .env || (echo "ERROR: .env file missing. Copy from .env.production" && exit 1)
+	@test -f .env || (echo "ERROR: .env file missing. Copy from .env.production.example and set deployment secrets" && exit 1)
 	@grep -q "^POSTGRES_PASSWORD=$$" .env && echo "ERROR: POSTGRES_PASSWORD not set" && exit 1 || true
 	@grep -q "^JWT_SECRET=$$" .env && echo "ERROR: JWT_SECRET not set" && exit 1 || true
 	@echo "Environment check passed."

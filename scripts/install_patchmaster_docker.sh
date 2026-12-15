@@ -51,7 +51,7 @@ PLAYWRIGHT_BROWSERS_PATH="${PLAYWRIGHT_BROWSERS_PATH:-/ms-playwright}"
 
 ENV_FILE="${ROOT}/.env"
 if [[ ! -f "$ENV_FILE" ]]; then
-  cp "${ROOT}/.env.production" "$ENV_FILE"
+  (umask 077; cp "${ROOT}/.env.production.example" "$ENV_FILE")
 fi
 
 mkdir -p "${ROOT}/reports"

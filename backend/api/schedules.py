@@ -10,7 +10,7 @@ Features:
 
 from datetime import datetime, timedelta
 from enum import Enum
-from typing import List, Optional
+from typing import Any, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -254,7 +254,7 @@ async def preview_schedule_next_runs(
     """
     try:
         import croniter
-        from datetime import timezone as pytz
+        import pytz
 
         if timezone not in SUPPORTED_TIMEZONES:
             raise HTTPException(
@@ -469,7 +469,7 @@ async def list_blackout_periods(
     now = datetime.utcnow()
 
     # Simulated blackouts (would normally be in database)
-    blackouts = [
+    blackouts: list[dict[str, Any]] = [
         {
             "id": 1,
             "name": "Holiday Freeze 2024",
