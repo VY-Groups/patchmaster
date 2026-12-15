@@ -509,7 +509,7 @@ def _run_external_runner(target: str, run_dir: Path, log_file) -> int:
 
 
 def _target_status(target: str) -> dict[str, Any]:
-    status = {
+    status: dict[str, Any] = {
         "key": target,
         "label": _TARGETS[target]["label"],
         "description": _TARGETS[target]["description"],
@@ -748,7 +748,7 @@ async def start_testing_run(
             )
 
         run_id = _run_id_for(target)
-        record = {
+        record: dict[str, Any] = {
             "run_id": run_id,
             "target": target,
             "label": _TARGETS[target]["label"],

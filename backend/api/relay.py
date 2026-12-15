@@ -20,7 +20,7 @@ router = APIRouter(prefix="/api/relays", tags=["relays"],
                    dependencies=[Depends(require_role(UserRole.admin))])
 
 # in-memory cache: {relay_id: {patch_id: {"data": bytes, "checksum": str}}}
-_RELAY_CACHE = {}
+_RELAY_CACHE: dict[int, dict[str, dict]] = {}
 _MAX_ENTRY_BYTES = 8 * 1024 * 1024
 _MAX_CACHE_BYTES = 64 * 1024 * 1024
 _MAX_CACHE_ENTRIES = 1024

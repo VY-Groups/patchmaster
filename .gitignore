@@ -120,3 +120,9 @@ CUserstestDesktoppat-1/
 !backend/static/install-agent.ps1
 !backend/static/install-agent.cmd
 !backend/static/install.sh
+
+# Local deployment material and diagnostic exports; never add new copies.
+.env.production
+.env.production.local
+/backup_patchmaster_*.sql
+/docker-logs-*.csv

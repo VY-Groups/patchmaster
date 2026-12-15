@@ -3,6 +3,7 @@
 import os
 import logging
 from typing import List, Optional
+from dataclasses import dataclass
 
 import strawberry
 from strawberry.fastapi import GraphQLRouter
@@ -10,9 +11,9 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from fastapi import Depends
 
-from auth import get_current_user
+from auth import require_role
 from database import async_session
-from models.db_models import Host, PatchJob, User, CVE
+from models.db_models import Host, PatchJob, User, CVE, UserRole
 
 logger = logging.getLogger(__name__)
 
@@ -21,6 +22,7 @@ logger = logging.getLogger(__name__)
 
 
 @strawberry.type(description="A host in Patch-SecOps Solution")
+@dataclass(kw_only=True)
 class HostType:
     id: int
     hostname: str
@@ -37,13 +39,14 @@ class HostType:
             hostname=host.hostname,
             ip=host.ip,
             os_version=host.os_version,
-            status=host.status or "unknown",
-            last_seen=host.last_seen.isoformat() if host.last_seen else None,
+            status="online" if host.is_online else "offline",
+            last_seen=host.last_heartbeat.isoformat() if host.last_heartbeat else None,
             tenant_id=host.tenant_id,
         )
 
 
 @strawberry.type(description="A patch job")
+@dataclass(kw_only=True)
 class PatchJobType:
     id: int
     host_id: int
@@ -56,6 +59,9 @@ class PatchJobType:
 
     @classmethod
     def from_db(cls, job: PatchJob) -> "PatchJobType":
+        result = job.result if isinstance(job.result, dict) else {}
+        installed = result.get("packages_installed")
+        error = result.get("error")
         return cls(
             id=job.id,
             host_id=job.host_id,
@@ -67,14 +73,15 @@ class PatchJobType:
             else str(job.action),
             started_at=job.started_at.isoformat() if job.started_at else None,
             completed_at=job.completed_at.isoformat() if job.completed_at else None,
-            packages_installed=job.packages_installed,
-            error_message=job.error_message,
+            packages_installed=installed if type(installed) is int else None,
+            error_message=error if isinstance(error, str) else None,
         )
 
 
 @strawberry.type(description="A CVE vulnerability")
+@dataclass(kw_only=True)
 class CVEType:
-    id: int
+    id: str
     cve_id: str
     description: Optional[str]
     severity: str
@@ -86,18 +93,19 @@ class CVEType:
     def from_db(cls, cve: CVE) -> "CVEType":
         return cls(
             id=cve.id,
-            cve_id=cve.cve_id,
+            cve_id=cve.id,
             description=cve.description,
-            severity=cve.severity or "unknown",
+            severity=cve.severity.value if cve.severity else "unknown",
             cvss_score=cve.cvss_score,
             published_date=cve.published_date.isoformat()
             if cve.published_date
             else None,
-            affected_packages=cve.affected_packages,
+            affected_packages=cve.affected_products,
         )
 
 
 @strawberry.type(description="A user")
+@dataclass(kw_only=True)
 class UserType:
     id: int
     username: str
@@ -122,18 +130,21 @@ class UserType:
 
 
 @strawberry.type
+@dataclass(kw_only=True)
 class HostEdge:
     node: HostType
     cursor: str
 
 
 @strawberry.type
+@dataclass(kw_only=True)
 class HostConnection:
     edges: List[HostEdge]
     page_info: "PageInfo"
 
 
 @strawberry.type
+@dataclass(kw_only=True)
 class PageInfo:
     has_next_page: bool
     has_previous_page: bool
@@ -168,6 +179,7 @@ class Query:
                 except ValueError:
                     pass
 
+            first = max(1, min(first, 100))
             query = query.limit(first + 1)
             result = await session.execute(query)
             hosts = result.scalars().all()
@@ -211,7 +223,7 @@ class Query:
             query = select(PatchJob).order_by(PatchJob.id.desc())
             if host_id:
                 query = query.where(PatchJob.host_id == host_id)
-            query = query.limit(first)
+            query = query.limit(max(1, min(first, 100)))
             result = await session.execute(query)
             jobs = result.scalars().all()
             return [PatchJobType.from_db(j) for j in jobs]
@@ -219,14 +231,14 @@ class Query:
     @strawberry.field(description="Get CVE by ID or CVE ID")
     async def cve(
         self,
-        id: Optional[int] = None,
+        id: Optional[str] = None,
         cve_id: Optional[str] = None,
     ) -> Optional[CVEType]:
         async with async_session() as session:
             if id:
                 result = await session.execute(select(CVE).where(CVE.id == id))
             elif cve_id:
-                result = await session.execute(select(CVE).where(CVE.cve_id == cve_id))
+                result = await session.execute(select(CVE).where(CVE.id == cve_id))
             else:
                 return None
             cve = result.scalar_one_or_none()
@@ -242,7 +254,7 @@ class Query:
             query = select(CVE).order_by(CVE.published_date.desc())
             if severity:
                 query = query.where(CVE.severity == severity)
-            query = query.limit(first)
+            query = query.limit(max(1, min(first, 100)))
             result = await session.execute(query)
             cves = result.scalars().all()
             return [CVEType.from_db(c) for c in cves]
@@ -275,7 +287,7 @@ class Mutation:
                 ip=input.ip,
                 os_version=input.os_version,
                 tenant_id=input.tenant_id,
-                status="pending",
+                is_online=False,
             )
             session.add(host)
             await session.commit()
@@ -291,7 +303,8 @@ schema = strawberry.Schema(query=Query, mutation=Mutation)
 def create_graphql_router() -> GraphQLRouter:
     """Create and configure the GraphQL router.
 
-    Every request must carry a valid access token (plan S0-1): the schema
+    Every request requires an administrator until tenant-aware resolver
+    authorization is implemented. The schema
     exposes host IPs/tenants and a create_host write mutation, so it is not
     read-only despite the old comment in main.py.
     """
@@ -299,5 +312,5 @@ def create_graphql_router() -> GraphQLRouter:
         schema,
         path="/graphql",
         graphql_ide="graphiql",
-        dependencies=[Depends(get_current_user)],
+        dependencies=[Depends(require_role(UserRole.admin))],
     )

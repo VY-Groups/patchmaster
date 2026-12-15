@@ -768,6 +768,7 @@ async def _fetch_catalog(repo: MirrorRepo) -> tuple[list[dict[str, Any]], dict[s
         download_url = str(item.get("source_url", "") or item.get("url", "") or item.get("download_url", "") or item.get("href", "")).strip()
         checksum = str(item.get("checksum", "") or item.get("sha256", "") or "").strip()
         fixed_version = str(item.get("fixed_version", "")).strip()
+        package_meta = item.get("package_meta")
         normalized.append(
             {
                 "package_name": pkg_name,
@@ -775,7 +776,7 @@ async def _fetch_catalog(repo: MirrorRepo) -> tuple[list[dict[str, Any]], dict[s
                 "architecture": architecture,
                 "source_url": download_url,
                 "checksum": checksum,
-                "package_meta": {**(item.get("package_meta") if isinstance(item.get("package_meta"), dict) else {}), "fixed_version": fixed_version},
+                "package_meta": {**(package_meta if isinstance(package_meta, dict) else {}), "fixed_version": fixed_version},
             }
         )
     return normalized, fetch_meta
@@ -1608,7 +1609,8 @@ async def compare_host_against_catalog(
     rows = rows[:limit]
     status_counts: dict[str, int] = {}
     for row in rows:
-        status_counts[row["status"]] = status_counts.get(row["status"], 0) + 1
+        status_key = str(row["status"])
+        status_counts[status_key] = status_counts.get(status_key, 0) + 1
     return {
         "host": {"id": host.id, "hostname": host.hostname, "ip": host.ip, "os": host.os},
         "repo_scope": repo_ids,
