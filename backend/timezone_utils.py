@@ -6,7 +6,8 @@ Ensures consistent timezone handling throughout the application.
 """
 
 import os
-from datetime import datetime, timezone as pytz
+from datetime import datetime, tzinfo
+import pytz
 from typing import Optional
 
 
@@ -166,7 +167,7 @@ def format_datetime_with_timezone(
     return f"{local_dt.strftime(fmt)} {tzname_from_tz(tz)}"
 
 
-def tzname_from_tz(tz: pytz.timezone) -> str:
+def tzname_from_tz(tz: tzinfo) -> str:
     """Get timezone name from tz object."""
     # Get the timezone name
     return str(tz)
@@ -256,7 +257,7 @@ def get_utc_offset(tz_name: str) -> str:
 
     # Format as +HH:MM
     if offset:
-        if len(offset) == 4:  # +HHMM
+        if len(offset) == 5:  # +HHMM
             return f"{offset[:3]}:{offset[3:]}"
         return offset
     return "+00:00"
