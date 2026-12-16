@@ -155,3 +155,59 @@ def test_cancelled_ssh_connect_closes_after_worker_returns(monkeypatch):
         assert not (await conn.run("list_packages")).ok
 
     asyncio.run(exercise())
+
+
+def test_transport_saturation_refuses_submission_and_keeps_cancelled_slot(monkeypatch):
+    import connectors
+    import paramiko
+
+    release = threading.Event()
+    all_started = threading.Event()
+    guard = threading.Lock()
+    started = 0
+    clients = []
+
+    def factory():
+        client = MagicMock()
+        clients.append(client)
+        def connect(*args, **kwargs):
+            nonlocal started
+            with guard:
+                started += 1
+                if started == connectors._TRANSPORT_WORKERS:
+                    all_started.set()
+            if not release.wait(8):
+                raise RuntimeError("test worker was not released")
+        client.connect.side_effect = connect
+        return client
+
+    monkeypatch.setattr(paramiko, "SSHClient", factory)
+
+    async def exercise():
+        host = SimpleNamespace(ip="192.0.2.10")
+        def new_connector():
+            return connector_for(host, mode="ssh", credentials={"username": "fixture"})
+        active = [new_connector() for _ in range(connectors._TRANSPORT_WORKERS)]
+        tasks = [asyncio.create_task(conn.connect()) for conn in active]
+        rejected = new_connector()
+        try:
+            await _wait_for_worker(all_started)
+            for _ in range(32):
+                with pytest.raises(connectors.TransportBusyError):
+                    await asyncio.wait_for(rejected.connect(), timeout=0.25)
+            # Failed admission must not wait for a slot just to clean up.
+            await asyncio.wait_for(rejected.close(), timeout=0.25)
+            tasks[0].cancel()
+            await asyncio.sleep(0)
+            assert not tasks[0].done()
+            with pytest.raises(connectors.TransportBusyError):
+                await asyncio.wait_for(rejected.connect(), timeout=0.25)
+            assert len(clients) == connectors._TRANSPORT_WORKERS
+        finally:
+            release.set()
+            await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=5)
+            await asyncio.gather(*(conn.close() for conn in active))
+        assert await rejected.connect()
+        await rejected.close()
+
+    asyncio.run(exercise())

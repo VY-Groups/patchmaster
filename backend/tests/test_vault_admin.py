@@ -48,3 +48,19 @@ def test_vault_create_and_cross_host_rotation_refusal(monkeypatch):
         row = db.add.call_args.args[0]
         assert row.scope_id == "1" and "test-password" not in row.ciphertext
         assert client.put("/api/vault/hosts/1/credentials/11", json=payload).status_code == 404
+
+
+def test_inventory_capacity_exhaustion_returns_retryable_503(monkeypatch):
+    from connectors import TransportBusyError
+
+    app = FastAPI()
+    app.include_router(vault_admin.router)
+    db = AsyncMock()
+    db.get.return_value = SimpleNamespace(id=1, tenant_id=7)
+    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(role=UserRole.admin, username="admin")
+    app.dependency_overrides[get_db] = lambda: db
+    monkeypatch.setattr(vault_admin, "inventory", AsyncMock(side_effect=TransportBusyError("busy")))
+    with TestClient(app) as client:
+        response = client.post("/api/vault/hosts/1/inventory", json={"mode": "ssh", "credential_id": 1})
+        assert response.status_code == 503
+        assert response.headers["Retry-After"] == "5"

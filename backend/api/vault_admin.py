@@ -18,6 +18,7 @@ from database import get_db
 from models.db_models import Credential, Host, UserRole
 from vault import CredentialVault
 from agentless import inventory, reboot_required
+from connectors import TransportBusyError
 
 router = APIRouter(prefix="/api/vault", tags=["vault"],
                    dependencies=[Depends(require_role(UserRole.admin))])
@@ -148,6 +149,8 @@ async def host_inventory(host_id: int, body: InventoryInput, db: AsyncSession = 
         raise HTTPException(422, "Select exactly one host credential for agentless inventory")
     try:
         result = await inventory(host, mode=body.mode, session=db, credential_id=body.credential_id)
+    except TransportBusyError:
+        raise HTTPException(503, "Remote transport capacity exhausted", headers={"Retry-After": "5"}) from None
     except (ValueError, RuntimeError):
         raise HTTPException(422, "Inventory operation refused") from None
     if not result["ok"]:

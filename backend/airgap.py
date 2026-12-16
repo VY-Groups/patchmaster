@@ -11,7 +11,8 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from sqlalchemy import select, func
 
 from evidence import create_bundle, _hash_payload
-from models.db_models import EvidenceBundle
+from models.db_models import EvidenceBundle, EvidenceItem
+from models.db_models.evidence import AirgapSourceManifest
 
 
 def _digest(value):
@@ -100,14 +101,75 @@ def validate_trusted_bundle(bundle: dict, policy: Optional[dict] = None,
     return True, []
 
 
+def _canonical_record(record: dict) -> str:
+    return json.dumps(record, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=False, allow_nan=False)
+
+
+def _source_receipt(record: dict) -> dict:
+    bundle = record["manifest"]
+    return {
+        "bundle_hash": bundle["bundle_hash"],
+        "signer_key_id": bundle["signer_key_id"],
+        "signature": bundle["signature"],
+        "manifest_hash": hashlib.sha256(signed_manifest_bytes(bundle)).hexdigest(),
+        "record_hash": hashlib.sha256(_canonical_record(record).encode("utf-8")).hexdigest(),
+        "verified_at": record["verified_at"],
+    }
+
+
+async def read_verified_source_manifest(session, bundle_id: int, policy: dict) -> dict:
+    """Reverify persisted source evidence using a caller-owned trust policy.
+
+    Validity is evaluated at the recorded acceptance time; current key trust
+    and revocation are still enforced. No import or signature is synthesized.
+    """
+    if not isinstance(policy, dict) or "tenant_id" not in policy:
+        raise ValueError("trusted import policy required")
+    local = await session.get(EvidenceBundle, bundle_id)
+    if local is None or local.tenant_id != policy["tenant_id"]:
+        raise ValueError("source manifest unavailable")
+    source = await session.get(AirgapSourceManifest, bundle_id)
+    if source is None:
+        raise ValueError("source manifest unavailable")
+    try:
+        record = json.loads(source.record)
+        bundle = record["manifest"]
+        verified_at = record["verified_at"]
+        if type(verified_at) is not int or verified_at > int(time.time()):
+            raise ValueError("invalid acceptance time")
+        if record["signer_public_key"] != policy["trusted_keys"][bundle["signer_key_id"]]:
+            raise ValueError("source signer key mismatch")
+        if bundle["job_id"] != local.job_id or local.storage_ref != "airgap:" + bundle["bundle_hash"]:
+            raise ValueError("source identity mismatch")
+        ok, _ = validate_trusted_bundle(bundle, policy, now=verified_at)
+        if not ok:
+            raise ValueError("source signature verification failed")
+        receipt = _source_receipt(record)
+    except (ValueError, TypeError, KeyError, AttributeError) as exc:
+        raise ValueError("source manifest verification failed") from exc
+    reference = "airgap-manifest:sha256:" + receipt["record_hash"]
+    stored = (await session.execute(select(EvidenceItem.id).where(
+        EvidenceItem.bundle_id == bundle_id,
+        EvidenceItem.step == "offline_import",
+        EvidenceItem.kind == "source_receipt",
+        EvidenceItem.payload_ref == reference,
+        EvidenceItem.payload_hash == _hash_payload(receipt),
+    ))).scalar_one_or_none()
+    if stored is None:
+        raise ValueError("source receipt integrity mismatch")
+    return bundle
+
+
 async def import_bundle(session, bundle: dict, policy: Optional[dict] = None) -> dict:
     """Caller supplies controller-owned trust policy and commits transaction.
 
-    PostgreSQL transaction lock serializes import replay checks. The local
-    evidence record stores the source digest as a receipt, not a claim that
-    its locally generated signature is the original sender's signature.
+    PostgreSQL transaction lock serializes import replay checks. Preserve the
+    complete signed source and its verification metadata in the same
+    transaction as the content-addressed receipt and local evidence.
     """
-    ok, failures = validate_trusted_bundle(bundle, policy)
+    verified_at = int(time.time())
+    ok, failures = validate_trusted_bundle(bundle, policy, now=verified_at)
     if not ok:
         return {"ok": False, "reason": "; ".join(failures)}
     receipt = "airgap:" + bundle["bundle_hash"]
@@ -117,14 +179,19 @@ async def import_bundle(session, bundle: dict, policy: Optional[dict] = None) ->
     )).scalar_one_or_none()
     if existing is not None:
         return {"ok": False, "reason": "bundle already imported"}
+    if policy is None:
+        return {"ok": False, "reason": "trusted import policy required"}
+    record = {"manifest": bundle, "verified_at": verified_at,
+              "signer_public_key": policy["trusted_keys"][bundle["signer_key_id"]]}
+    canonical = _canonical_record(record)
+    source_receipt = _source_receipt(record)
     items = list(bundle["items"])
     items.append({"step": "offline_import", "kind": "source_receipt",
-                  "payload": {"bundle_hash": bundle["bundle_hash"],
-                              "signer_key_id": bundle["signer_key_id"],
-                              "signature": bundle["signature"],
-                              "manifest_hash": hashlib.sha256(signed_manifest_bytes(bundle)).hexdigest()}})
+                  "payload_ref": "airgap-manifest:sha256:" + source_receipt["record_hash"],
+                  "payload": source_receipt})
     local = await create_bundle(session, job_id=bundle["job_id"],
                                 tenant_id=bundle["tenant_id"], items=items)
     local.storage_ref = receipt
+    session.add(AirgapSourceManifest(bundle_id=local.id, record=canonical))
     await session.flush()
     return {"ok": True, "imported": len(bundle["items"]), "source_hash": bundle["bundle_hash"]}
