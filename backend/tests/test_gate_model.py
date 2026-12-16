@@ -289,3 +289,14 @@ def test_parse_gates_empty_when_absent():
 def test_run_status_states():
     for s in ("pending", "running", "passed", "failed", "held", "rolled_back", "overridden"):
         assert RunStatus(s).value == s
+
+def test_required_gate_missing_skipped_and_duplicate_fail_closed():
+    definitions = [GateDefinition(type="disk_space"), GateDefinition(type="disk_space", severity="advisory")]
+    assert decide([], definitions).outcome == "hold"
+    for status in ("skipped", "overridden", "pending", "failed"):
+        results = [GateResult(gate_type="disk_space", status=status),
+                   GateResult(gate_type="disk_space", status="passed")]
+        assert decide(results, definitions).outcome == "hold"
+    assert decide([GateResult(gate_type="wrong", status="passed")], definitions).outcome == "hold"
+    passed = GateResult(gate_type="disk_space", status="passed")
+    assert decide([passed, passed, passed], definitions).outcome == "hold"

@@ -310,3 +310,91 @@ def test_downgrade_to_base_removes_schema():
 
     sig = asyncio.run(_schema_signature(FRESH_DB))
     assert "hosts" not in sig["tables"], "downgrade must drop the model schema"
+
+
+def test_real_airgap_manifest_persistence_and_reverification(monkeypatch):
+    """Commit/read on a separate connection, refuse replay and modified evidence."""
+    import json
+    from sqlalchemy import select
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+    from models.db_models import EvidenceBundle
+    from models.db_models.evidence import AirgapSourceManifest
+    from test_airgap_trust import _signed
+    from airgap import import_bundle, read_verified_source_manifest
+
+    monkeypatch.delenv("PM_EVIDENCE_SIGNING_KEY", raising=False)
+
+    async def exercise():
+        dbname = "pm_migrate_airgap_manifest"
+        await _reset_db(dbname)
+        await _migrate(dbname)
+        engine = create_async_engine(_url_for(dbname))
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        signed, policy, _ = _signed()
+        try:
+            async with factory.begin() as session:
+                assert (await import_bundle(session, signed, policy))["ok"]
+                local_id = (await session.execute(select(EvidenceBundle.id))).scalar_one()
+            async with factory.begin() as session:
+                assert await read_verified_source_manifest(session, local_id, policy) == signed
+                assert not (await import_bundle(session, signed, policy))["ok"]
+                with pytest.raises(ValueError):
+                    await read_verified_source_manifest(session, local_id, {**policy, "tenant_id": "other"})
+                source = await session.get(AirgapSourceManifest, local_id)
+                record = json.loads(source.record)
+                record["verified_at"] -= 1
+                source.record = json.dumps(record)
+                await session.flush()
+                with pytest.raises(ValueError):
+                    await read_verified_source_manifest(session, local_id, policy)
+                record["manifest"]["items"][0]["payload"]["ok"] = False
+                source.record = json.dumps(record)
+                await session.flush()
+                with pytest.raises(ValueError):
+                    await read_verified_source_manifest(session, local_id, policy)
+        finally:
+            await engine.dispose()
+
+    asyncio.run(exercise())
+
+
+def test_airgap_concurrent_import_and_rollback(monkeypatch):
+    """Two independent transactions admit one source; rollback releases admission."""
+    from sqlalchemy import select, func
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+    from models.db_models import EvidenceBundle
+    from models.db_models.evidence import AirgapSourceManifest
+    from test_airgap_trust import _signed
+    from airgap import import_bundle, read_verified_source_manifest
+
+    monkeypatch.delenv("PM_EVIDENCE_SIGNING_KEY", raising=False)
+
+    async def exercise():
+        dbname = "pm_migrate_airgap_concurrent"
+        await _reset_db(dbname)
+        await _migrate(dbname)
+        engine = create_async_engine(_url_for(dbname))
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        signed, policy, _ = _signed()
+        try:
+            async with factory() as session:
+                assert (await import_bundle(session, signed, policy))["ok"]
+                await session.rollback()
+            async with factory.begin() as session:
+                assert (await session.execute(select(func.count()).select_from(EvidenceBundle))).scalar_one() == 0
+                assert (await session.execute(select(func.count()).select_from(AirgapSourceManifest))).scalar_one() == 0
+
+            async def admit():
+                async with factory.begin() as session:
+                    return await import_bundle(session, signed, policy)
+
+            results = await asyncio.wait_for(asyncio.gather(admit(), admit()), timeout=20)
+            assert sorted(result["ok"] for result in results) == [False, True]
+            async with factory.begin() as session:
+                local_id = (await session.execute(select(EvidenceBundle.id))).scalar_one()
+                assert await read_verified_source_manifest(session, local_id, policy) == signed
+                assert (await session.execute(select(func.count()).select_from(AirgapSourceManifest))).scalar_one() == 1
+        finally:
+            await engine.dispose()
+
+    asyncio.run(exercise())

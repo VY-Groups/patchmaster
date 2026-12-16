@@ -40,22 +40,15 @@ def test_topology_stop_on_tolerance():
     assert r["status"] == "stopped"
 
 
-def test_airgap_import_valid():
+def test_airgap_import_without_trust_policy_refused():
     async def main():
-        from unittest.mock import AsyncMock, MagicMock
-        session = AsyncMock()
-        session.add = lambda x: None
-        session.flush = AsyncMock()
-        res = MagicMock()
-        res.scalar_one_or_none.return_value = None
-        session.execute.return_value = res
-        bundle = {"bundle_hash": None, "items": [], "job_id": "j"}
-        # compute hash
+        from unittest.mock import AsyncMock
         import hashlib
-        h = hashlib.sha256()
-        h.update(b"j")
-        bundle["bundle_hash"] = h.hexdigest()
-        bundle["previous_bundle_hash"] = None
-        return await import_bundle(session, bundle)
-    r = _run(main())
-    assert r["ok"] is True
+        session = AsyncMock()
+        bundle = {"bundle_hash": hashlib.sha256(b"j").hexdigest(),
+                  "items": [], "job_id": "j", "previous_bundle_hash": None}
+        result = await import_bundle(session, bundle)
+        session.execute.assert_not_awaited()
+        return result
+    assert _run(main())["ok"] is False
+
