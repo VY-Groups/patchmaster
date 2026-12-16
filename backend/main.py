@@ -76,6 +76,7 @@ from api.tenants import router as tenants_router
 from api.ring_rollout import router as ring_rollout_router
 from rollout_dispatch import dispatch_loop
 from api.relay import router as relay_router
+from api.relay_identity import router as relay_identity_router
 from api.vault_admin import router as vault_admin_router
 from api.restore_drills import router as restore_drills_router
 from api.runbook import router as runbook_router, run_due_runbook_schedules
@@ -662,6 +663,7 @@ app.include_router(evidence_router)
 app.include_router(tenants_router)
 app.include_router(ring_rollout_router)
 app.include_router(relay_router)
+app.include_router(relay_identity_router)
 app.include_router(vault_admin_router)
 app.include_router(restore_drills_router)
 app.include_router(runbook_router)
