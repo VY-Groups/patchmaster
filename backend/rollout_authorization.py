@@ -32,7 +32,7 @@ def issue_receipt(run_id: int, ring_index: int, scope_digest: str, approver_id: 
     return {"body": body, "signature": base64.b64encode(key.sign(_canonical(body))).decode("ascii")}
 
 
-def verify_receipt(receipt, run_id: int, ring_index: int, scope_digest: str) -> bool:
+def verify_receipt(receipt, run_id: int, ring_index: int, scope_digest: str, *, now: int | None = None) -> bool:
     try:
         key = _signing_key()
         if key is None or not isinstance(receipt, dict) or set(receipt) != {"body", "signature"}:
@@ -49,7 +49,7 @@ def verify_receipt(receipt, run_id: int, ring_index: int, scope_digest: str) -> 
         if (body["version"] != 1 or body["run_id"] != run_id or body["ring_index"] != ring_index
                 or body["scope_digest"] != scope_digest or body["approver_id"] <= 0
                 or body["expires_at"] != body["issued_at"] + TTL_SECONDS
-                or not body["issued_at"] <= int(time.time()) < body["expires_at"]):
+                or not body["issued_at"] <= (int(time.time()) if now is None else now) < body["expires_at"]):
             return False
         signature = base64.b64decode(receipt["signature"], validate=True)
         key.public_key().verify(signature, _canonical(body))

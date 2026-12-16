@@ -398,3 +398,54 @@ def test_airgap_concurrent_import_and_rollback(monkeypatch):
             await engine.dispose()
 
     asyncio.run(exercise())
+
+
+def test_real_rollout_execution_receipt_persistence(monkeypatch):
+    """Real PostgreSQL admission, duplicate refusal and fresh result reverification."""
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+    from models.db_models import Host, PatchJob, PatchAction, JobStatus, RingRolloutPolicy, RingRolloutRun, RingRolloutStatus
+    from test_rollout_execution_evidence import _keys, _sign, _scope
+    import rollout_execution_evidence as ev
+
+    signer = _keys(monkeypatch)
+
+    async def exercise():
+        dbname = "pm_migrate_rollout_evidence"
+        await _reset_db(dbname)
+        await _migrate(dbname)
+        engine = create_async_engine(_url_for(dbname))
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        try:
+            async with factory.begin() as session:
+                host = Host(hostname="evidence-fixture", ip="192.0.2.7", agent_id="fixture-7",
+                            os="Ubuntu", management_mode="agent")
+                policy = RingRolloutPolicy(name="fixture")
+                session.add_all([host, policy])
+                await session.flush()
+                run = RingRolloutRun(policy_id=policy.id, action=PatchAction.install, dry_run=False,
+                                     status=RingRolloutStatus.running, dispatch_state="active", queue_job_id="fixture",
+                                     request_payload={"policy_digest": "f" * 64, "requester_id": 1,
+                                         "requester_role": "admin", "packages": ["pkg-a"], "hold_packages": []})
+                job = PatchJob(host_id=host.id, action=PatchAction.install, status=JobStatus.success,
+                               dry_run=False, packages=["pkg-a"], hold_packages=[], result={"installed": 1}, output="ok")
+                session.add_all([run, job])
+                await session.flush()
+                _scope(run, job, host)
+                run_id, job_id = run.id, job.id
+                await session.flush()
+            async with factory.begin() as session:
+                challenge = await ev.load_challenge(session, run_id, job_id)
+                receipt = _sign(signer, challenge)
+                assert await ev.receipt_status(session, run_id, job_id) is None
+                assert await ev.persist_receipt(session, run_id, job_id, receipt)
+            async with factory.begin() as session:
+                assert await ev.receipt_status(session, run_id, job_id) is True
+                assert not await ev.persist_receipt(session, run_id, job_id, receipt)
+                job = await session.get(PatchJob, job_id)
+                job.result = {"installed": 2}
+                await session.flush()
+                assert await ev.receipt_status(session, run_id, job_id) is False
+        finally:
+            await engine.dispose()
+
+    asyncio.run(exercise())
