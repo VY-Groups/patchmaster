@@ -19,7 +19,9 @@ def _now() -> datetime:
 
 
 def _hosts(ctx: dict) -> list:
-    return list(ctx.get("hosts") or [])
+    hosts = ctx.get("hosts")
+    # A mapping, string or solitary host object is not a verified selection.
+    return list(hosts) if isinstance(hosts, (list, tuple)) else []
 
 
 def _param(defn: GateDefinition, ctx: dict, key: str, default: Any = None) -> Any:
@@ -58,7 +60,7 @@ async def _host_reachable(defn: GateDefinition, ctx: dict) -> GateResult:
     bad = []
     obs = []
     for h in hosts:
-        online = bool(_host_attr(h, "is_online", False))
+        online = _host_attr(h, "is_online", False) is True
         obs.append({"id": _host_attr(h, "id"), "online": online})
         if not online:
             bad.append(_host_attr(h, "id"))
@@ -70,6 +72,8 @@ async def _host_reachable(defn: GateDefinition, ctx: dict) -> GateResult:
 
 async def _heartbeat_alive(defn: GateDefinition, ctx: dict) -> GateResult:
     max_age = int(_param(defn, ctx, "max_age_seconds", 300))
+    if max_age <= 0:
+        return _make_result(defn, GateStatus.failed.value, {}, "invalid_heartbeat_threshold")
     hosts = _hosts(ctx)
     bad = []
     obs = []
@@ -88,7 +92,7 @@ async def _heartbeat_alive(defn: GateDefinition, ctx: dict) -> GateResult:
                 age = int((now - hb).total_seconds())
             except Exception:
                 age = 10**9
-        ok = age <= max_age
+        ok = 0 <= age <= max_age
         obs.append({"id": _host_attr(h, "id"), "age_seconds": age, "ok": ok})
         if not ok:
             bad.append(_host_attr(h, "id"))
@@ -136,7 +140,7 @@ async def _service_health(defn: GateDefinition, ctx: dict) -> GateResult:
     bad = []
     obs = []
     for h in hosts:
-        healthy = bool(_host_attr(h, "services_healthy", True))
+        healthy = _host_attr(h, "services_healthy", None) is True
         obs.append({"id": _host_attr(h, "id"), "healthy": healthy})
         if not healthy:
             bad.append(_host_attr(h, "id"))
@@ -151,7 +155,7 @@ async def _drift_clean(defn: GateDefinition, ctx: dict) -> GateResult:
     bad = []
     obs = []
     for h in hosts:
-        status = str(_host_attr(h, "drift_status", "clean") or "clean")
+        status = str(_host_attr(h, "drift_status", "unknown") or "unknown")
         ok = status == "clean"
         obs.append({"id": _host_attr(h, "id"), "drift_status": status, "ok": ok})
         if not ok:
@@ -172,9 +176,8 @@ async def _maintenance_window(defn: GateDefinition, ctx: dict) -> GateResult:
     # merge defn parameters into maintenance config
     for k, v in (defn.parameters or {}).items():
         maintenance.setdefault(k, v)
-    if not maintenance.get("require_window", False) and not defn.parameters.get("require_window"):
-        # default: no window required -> pass
-        pass
+    if defn.parameters.get("require_window") is True:
+        maintenance["require_window"] = True
     # reuse ring_rollout helper
     try:
         import api.ring_rollout as rr
@@ -200,24 +203,37 @@ async def _maintenance_window(defn: GateDefinition, ctx: dict) -> GateResult:
         return _make_result(defn, GateStatus.passed.value,
                             {"allowed": len(allowed), "filtered": filtered, "state": state}, "ok")
 
-    # No session/windows: pass if no blocking window declared
+    # No data is not proof of an active required maintenance window.
+    if maintenance.get("require_window"):
+        return _make_result(defn, GateStatus.failed.value, {}, "maintenance_window_unverified")
     return _make_result(defn, GateStatus.passed.value, {"hosts": len(hosts)}, "no window enforcement")
 
 
 async def _restore_drill(defn: GateDefinition, ctx: dict) -> GateResult:
-    drill = ctx.get("drill_result")
-    if drill is None:
-        # fall back to run_summary
-        rs = ctx.get("run_summary") or {}
-        drill = rs.get("restore_drill") if isinstance(rs, dict) else None
-    passed = False
-    if isinstance(drill, dict):
-        passed = bool(drill.get("passed", False))
-    elif isinstance(drill, bool):
-        passed = drill
-    if not passed:
-        return _make_result(defn, GateStatus.failed.value, {"drill": drill}, "restore_drill_failed")
-    return _make_result(defn, GateStatus.passed.value, {"drill": drill}, "ok")
+    from sqlalchemy import select
+    from models.db_models import RestoreDrillRun, JobStatus
+    from recovery_attestation import verified_run
+
+    session = ctx.get("session")
+    hosts = _hosts(ctx)
+    if session is None or not hosts:
+        return _make_result(defn, GateStatus.failed.value, {}, "verified_recovery_evidence_required")
+    max_age = defn.parameters.get("max_age_seconds", 7 * 86400)
+    if type(max_age) is not int or not 1 <= max_age <= 30 * 86400:
+        return _make_result(defn, GateStatus.failed.value, {}, "invalid_recovery_evidence_age")
+    verified = []
+    for host in hosts:
+        if not getattr(host, "agent_id", None):
+            return _make_result(defn, GateStatus.failed.value, {}, "verified_recovery_evidence_required")
+        rows = (await session.execute(select(RestoreDrillRun).where(
+            RestoreDrillRun.host_id == host.id, RestoreDrillRun.status == JobStatus.success
+        ).order_by(RestoreDrillRun.completed_at.desc().nullslast()).limit(20))).scalars().all()
+        match = next((r for r in rows if verified_run(r, host, max_age_seconds=max_age)
+                      and r.within_sla is not False), None)
+        if match is None:
+            return _make_result(defn, GateStatus.failed.value, {"host_id": host.id}, "verified_recovery_evidence_required")
+        verified.append({"host_id": host.id, "drill_id": match.id})
+    return _make_result(defn, GateStatus.passed.value, {"verified_drills": verified}, "ok")
 
 
 async def _restore_capable(defn: GateDefinition, ctx: dict) -> GateResult:
@@ -247,7 +263,7 @@ async def _approval_granted(defn: GateDefinition, ctx: dict) -> GateResult:
         rs = ctx.get("run_summary") or {}
         if isinstance(rs, dict):
             approval = rs.get("approval_granted", rs.get("approved", False))
-    if not bool(approval):
+    if approval is not True:
         return _make_result(defn, GateStatus.failed.value, {"approval": approval}, "approval_not_granted")
     return _make_result(defn, GateStatus.passed.value, {"approval": approval}, "ok")
 
@@ -255,7 +271,7 @@ async def _approval_granted(defn: GateDefinition, ctx: dict) -> GateResult:
 async def _custom_probe(defn: GateDefinition, ctx: dict) -> GateResult:
     # context may carry a pre-computed result
     if "probe_result" in ctx:
-        ok = bool(ctx.get("probe_result"))
+        ok = ctx.get("probe_result") is True
         return _make_result(defn, GateStatus.passed.value if ok else GateStatus.failed.value,
                             {"probe_result": ok},
                             "ok" if ok else "probe_failed")
@@ -263,27 +279,18 @@ async def _custom_probe(defn: GateDefinition, ctx: dict) -> GateResult:
     if isinstance(results, dict):
         name = (defn.parameters or {}).get("name")
         if name is not None and name in results:
-            ok = bool(results[name])
+            ok = results[name] is True
             return _make_result(defn, GateStatus.passed.value if ok else GateStatus.failed.value,
                                 {"probe_result": ok}, "ok" if ok else "probe_failed")
         if results:
-            ok = all(bool(v) for v in results.values())
+            ok = all(v is True for v in results.values())
             return _make_result(defn, GateStatus.passed.value if ok else GateStatus.failed.value,
                                 {"probe_results": results}, "ok" if ok else "probe_failed")
-    # try HTTP probe if url provided
-    url = (defn.parameters or {}).get("url") or (defn.parameters or {}).get("http_url")
-    if url:
-        try:
-            import httpx
-            timeout = int((defn.parameters or {}).get("timeout_seconds", 5))
-            async with httpx.AsyncClient(timeout=timeout) as client:
-                r = await client.get(url)
-                ok = r.status_code < 400
-                return _make_result(defn, GateStatus.passed.value if ok else GateStatus.failed.value,
-                                    {"url": url, "status_code": r.status_code},
-                                    "ok" if ok else f"http_{r.status_code}")
-        except Exception as e:
-            return _make_result(defn, GateStatus.failed.value, {"url": url}, f"probe_error: {e}")
+    # A policy-supplied URL is not a trusted controller target. Require an
+    # independently collected probe result until an allowlisted probe service
+    # exists; never make arbitrary outbound requests from rollout policy.
+    if (defn.parameters or {}).get("url") or (defn.parameters or {}).get("http_url"):
+        return _make_result(defn, GateStatus.failed.value, {}, "trusted_probe_result_required")
     # no way to execute -> fail closed
     return _make_result(defn, GateStatus.failed.value, {"probe_results": results},
                         "probe_not_executed")
@@ -308,7 +315,17 @@ async def check_gate(defn: GateDefinition, ctx: dict) -> GateResult:
     checker = GATE_CHECKERS.get(defn.type)
     if checker is None:
         return _make_result(defn, GateStatus.failed.value, {}, f"unknown_gate_type: {defn.type}")
+    host_gates = {"host_reachable", "heartbeat_alive", "disk_space", "snapshot_present",
+                  "service_health", "drift_clean", "restore_capable", "maintenance_window"}
+    if not isinstance(ctx, dict):
+        return _make_result(defn, GateStatus.failed.value, {}, "invalid_gate_context")
+    if defn.type in host_gates:
+        hosts = ctx.get("hosts")
+        if hosts is not None and not isinstance(hosts, (list, tuple)):
+            return _make_result(defn, GateStatus.failed.value, {}, "invalid_host_selection")
+        if not _hosts(ctx):
+            return _make_result(defn, GateStatus.failed.value, {}, "no_hosts_to_verify")
     try:
-        return await checker(defn, ctx or {})
+        return await checker(defn, ctx)
     except Exception as exc:  # pragma: no cover - defensive
         return _make_result(defn, GateStatus.failed.value, {}, f"checker_error: {exc}")

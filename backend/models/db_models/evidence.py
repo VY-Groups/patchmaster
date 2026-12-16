@@ -53,3 +53,11 @@ class AirgapSourceManifest(Base):
     bundle_id = Column(Integer, ForeignKey("evidence_bundles.id", ondelete="CASCADE"),
                        primary_key=True)
     record = Column(Text, nullable=False)
+
+
+class RolloutExecutionAttestation(Base):
+    """One independently signed observation per admitted patch job."""
+
+    __tablename__ = "rollout_execution_attestations"
+    job_id = Column(Integer, ForeignKey("patch_jobs.id", ondelete="CASCADE"), primary_key=True)
+    record = Column(Text, nullable=False)
