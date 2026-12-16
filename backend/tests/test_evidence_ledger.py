@@ -34,3 +34,11 @@ def test_create_bundle_records_hash_chain(mock_db_session):
     assert bundle.bundle_hash
     assert bundle.item_count == 1
     assert bundle.previous_bundle_hash is None  # first bundle
+
+def test_invalid_signing_configuration_fails_before_database_write(monkeypatch, mock_db_session):
+    from unittest.mock import MagicMock
+    monkeypatch.setenv("PM_EVIDENCE_SIGNING_KEY", "not-a-valid-seed")
+    mock_db_session.add = MagicMock()
+    with pytest.raises(ValueError, match="Invalid evidence signing key"):
+        _run(create_bundle(mock_db_session, job_id="job-1"))
+    mock_db_session.add.assert_not_called()

@@ -51,10 +51,18 @@ def test_import_records_source_receipt_and_refuses_replay(monkeypatch):
     result = MagicMock()
     result.scalar_one_or_none.return_value = None
     session.execute.return_value = result
-    create = AsyncMock(return_value=MagicMock())
+    session.add = MagicMock()
+    create = AsyncMock(return_value=MagicMock(id=7))
     monkeypatch.setattr(airgap, "create_bundle", create)
     assert asyncio.run(airgap.import_bundle(session, bundle, policy))["ok"]
     assert create.return_value.storage_ref == "airgap:" + bundle["bundle_hash"]
+    stored = session.add.call_args.args[0]
+    import json
+    record = json.loads(stored.record)
+    assert stored.bundle_id == 7
+    assert record["manifest"] == bundle
+    receipt = create.call_args.kwargs["items"][-1]
+    assert receipt["payload_ref"] == "airgap-manifest:sha256:" + receipt["payload"]["record_hash"]
     result.scalar_one_or_none.return_value = 10
     assert not asyncio.run(airgap.import_bundle(session, bundle, policy))["ok"]
     create.assert_awaited_once()

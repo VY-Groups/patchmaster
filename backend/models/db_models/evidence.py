@@ -44,3 +44,12 @@ class EvidenceItem(Base):
     created_at = Column(DateTime, default=_utcnow)
 
     bundle = relationship("EvidenceBundle", back_populates="items")
+
+
+class AirgapSourceManifest(Base):
+    """Canonical signed source evidence, separate from ordinary ledger reads."""
+
+    __tablename__ = "airgap_source_manifests"
+    bundle_id = Column(Integer, ForeignKey("evidence_bundles.id", ondelete="CASCADE"),
+                       primary_key=True)
+    record = Column(Text, nullable=False)
